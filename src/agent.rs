@@ -10,7 +10,7 @@ use crate::config;
 /// Marker printed after the agent command exits, followed by the exit code.
 /// The orchestrator watches captured pane output for this pattern.
 pub const EXIT_MARKER: &str = "AB_AGENT_EXIT:";
-pub const SUPPORTED_AGENTS: &[&str] = &["kiro-cli", "codex", "copilot"];
+pub const SUPPORTED_AGENTS: &[&str] = &["kiro-cli", "codex", "copilot", "pi"];
 
 /// Trait implemented by every agent backend (kiro-cli, codex, aider, etc.).
 pub trait AgentHarness {
@@ -301,12 +301,45 @@ impl AgentHarness for CopilotHarness {
     }
 }
 
+/// Harness for the `pi` interactive coding agent.
+///
+/// Pi accepts the initial message positionally and continues the latest
+/// project session with `--continue`.
+pub struct PiHarness;
+
+impl AgentHarness for PiHarness {
+    fn spawn_command(&self, prompt: &str) -> String {
+        wrap_with_exit_marker(&configured_command("pi", false, Some(prompt)))
+    }
+
+    fn name(&self) -> &str {
+        "pi"
+    }
+
+    fn start_command(&self) -> String {
+        wrap_with_exit_marker(&configured_command("pi", false, None))
+    }
+
+    fn process_name(&self) -> &str {
+        "pi"
+    }
+
+    fn idle_patterns(&self) -> &[&str] {
+        &["send a message", "/help for commands"]
+    }
+
+    fn active_patterns(&self) -> &[&str] {
+        &["esc to interrupt", "working…", "working..."]
+    }
+}
+
 /// Return a harness for a supported agent name.
 pub fn harness_for(agent: &str) -> Option<Box<dyn AgentHarness>> {
     match agent {
         "kiro-cli" => Some(Box::new(KiroCliHarness)),
         "codex" => Some(Box::new(CodexHarness)),
         "copilot" => Some(Box::new(CopilotHarness)),
+        "pi" => Some(Box::new(PiHarness)),
         _ => None,
     }
 }
@@ -459,6 +492,34 @@ mod tests {
         let command = harness.start_command();
         assert!(command.starts_with("'copilot' '-C' '.'"));
         assert!(!command.contains("--interactive"));
+    }
+
+    #[test]
+    fn pi_spawn_resume_and_start_commands_use_interactive_sessions() {
+        let cfg = config::builtin_effective("pi", "interactive").unwrap();
+        let harness = PiHarness;
+        let spawn = harness.spawn_command("implement it");
+        assert!(spawn.starts_with("'pi' 'implement it'"));
+        assert!(spawn.contains(EXIT_MARKER));
+        assert!(harness.start_command().starts_with("'pi'; __ab_ec=$?"));
+        assert!(harness
+            .resume_command("ignored")
+            .starts_with("'pi' '--continue'"));
+
+        let unattended = config::builtin_effective("pi", "unattended").unwrap();
+        assert!(
+            format_command(&unattended, false, Some("task")).starts_with("'pi' '--approve' 'task'")
+        );
+        assert!(format_command(&cfg, false, Some("it's $HOME")).contains("'it'\\''s $HOME'"));
+    }
+
+    #[test]
+    fn pi_harness_reports_process_and_completion_state() {
+        let harness = PiHarness;
+        assert_eq!(harness.name(), "pi");
+        assert_eq!(harness.process_name(), "pi");
+        assert!(harness.is_idle("/help for commands"));
+        assert!(!harness.is_idle("Working… esc to interrupt"));
     }
 
     #[test]

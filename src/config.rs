@@ -23,6 +23,9 @@ program = "codex"
 program = "copilot"
 # model = "auto"
 
+[agents.pi]
+program = "pi"
+
 # The prompt is appended automatically. These are complete argument lists.
 [profiles.interactive.kiro-cli]
 args = ["chat"]
@@ -35,6 +38,10 @@ resume_args = ["resume", "--last"]
 [profiles.interactive.copilot]
 args = ["-C", ".", "--interactive"]
 resume_args = ["-C", ".", "--continue"]
+
+[profiles.interactive.pi]
+args = []
+resume_args = ["--continue"]
 
 # Use "unattended" only when you explicitly trust the agent and repository.
 [profiles.unattended.kiro-cli]
@@ -50,6 +57,10 @@ resume_args = ["resume", "--last"]
 # Keep it opt-in: --no-ask-user only suppresses clarifying questions.
 args = ["-C", ".", "--allow-all", "--no-ask-user", "--interactive"]
 resume_args = ["-C", ".", "--allow-all", "--no-ask-user", "--continue"]
+
+[profiles.unattended.pi]
+args = ["--approve"]
+resume_args = ["--approve", "--continue"]
 "#;
 
 #[derive(Debug, Default, Deserialize)]

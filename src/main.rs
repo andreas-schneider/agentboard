@@ -75,7 +75,7 @@ fn main() -> Result<()> {
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "your user configuration file".to_owned());
             anyhow::bail!(
-                "Configured agent CLI '{}' (agent '{}') was not found on PATH. Install it, make sure it is executable, or update '{}' ([agents.{}.program]). Currently supported CLIs are kiro-cli, codex, and copilot.",
+                "Configured agent CLI '{}' (agent '{}') was not found on PATH. Install it, make sure it is executable, or update '{}' ([agents.{}.program]). Currently supported CLIs are kiro-cli, codex, copilot, and pi.",
                 effective.program,
                 effective.agent,
                 config_path,

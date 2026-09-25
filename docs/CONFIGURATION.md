@@ -34,6 +34,9 @@ program = "codex"
 program = "copilot"
 # model = "auto"
 
+[agents.pi]
+program = "pi"
+
 # The prompt is appended automatically. These are complete argument lists.
 [profiles.interactive.kiro-cli]
 args = ["chat"]
@@ -46,6 +49,10 @@ resume_args = ["resume", "--last"]
 [profiles.interactive.copilot]
 args = ["-C", ".", "--interactive"]
 resume_args = ["-C", ".", "--continue"]
+
+[profiles.interactive.pi]
+args = []
+resume_args = ["--continue"]
 
 # Use "unattended" only when you explicitly trust the agent and repository.
 [profiles.unattended.kiro-cli]
@@ -61,6 +68,10 @@ resume_args = ["resume", "--last"]
 # Keep it opt-in: --no-ask-user only suppresses clarifying questions.
 args = ["-C", ".", "--allow-all", "--no-ask-user", "--interactive"]
 resume_args = ["-C", ".", "--allow-all", "--no-ask-user", "--continue"]
+
+[profiles.unattended.pi]
+args = ["--approve"]
+resume_args = ["--approve", "--continue"]
 ```
 
 `agent` and `profile` select the defaults. Each `[agents.<name>]` entry defines
@@ -69,8 +80,8 @@ defines the complete arguments for starting and resuming that agent. The task
 prompt is appended automatically; arguments are passed as individual values,
 not as a shell command.
 
-Agentboard currently supports `kiro-cli`, `codex`, and GitHub Copilot CLI
-(`copilot`). Some terminal interaction
+Agentboard currently supports `kiro-cli`, `codex`, GitHub Copilot CLI
+(`copilot`), and `pi`. Some terminal interaction
 and completion detection remains specific to each supported CLI.
 
 ### Copilot autopilot
