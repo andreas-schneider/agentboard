@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -6,6 +7,112 @@ use anyhow::{Context, Result};
 
 pub const AGENT_WINDOW: &str = "agent";
 pub const SHELL_WINDOW: &str = "shell";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowActivity {
+    pub index: String,
+    pub name: String,
+    pub commands: Vec<String>,
+}
+
+/// Snapshot the windows and pane commands of every live session in one tmux call.
+pub fn list_window_activity() -> HashMap<String, Vec<WindowActivity>> {
+    let output = match Command::new("tmux")
+        .args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_current_command}\t#{pane_pid}",
+        ])
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return HashMap::new(),
+    };
+    parse_window_activity(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_window_activity(output: &str) -> HashMap<String, Vec<WindowActivity>> {
+    let mut sessions: HashMap<String, Vec<WindowActivity>> = HashMap::new();
+    for line in output.lines() {
+        let mut fields = line.splitn(5, '\t');
+        let (Some(session), Some(index), Some(name), Some(command), Some(pid)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        let command = if is_shell_command(command) {
+            pid.parse::<u32>()
+                .ok()
+                .and_then(shell_child_command)
+                .unwrap_or_else(|| command.to_owned())
+        } else {
+            command.to_owned()
+        };
+        let windows = sessions.entry(session.to_owned()).or_default();
+        if let Some(window) = windows.iter_mut().find(|window| window.index == index) {
+            if !window.commands.contains(&command) {
+                window.commands.push(command);
+            }
+        } else {
+            windows.push(WindowActivity {
+                index: index.to_owned(),
+                name: name.to_owned(),
+                commands: vec![command],
+            });
+        }
+    }
+    sessions
+}
+
+fn is_shell_command(command: &str) -> bool {
+    matches!(command, "bash" | "zsh" | "sh" | "fish" | "dash" | "ksh")
+}
+
+/// The child launched by an interactive shell retains the command line the
+/// user entered. The shell itself reports only `bash` to tmux.
+fn shell_child_command(shell_pid: u32) -> Option<String> {
+    let children =
+        std::fs::read_to_string(format!("/proc/{shell_pid}/task/{shell_pid}/children")).ok()?;
+    for pid in children.split_whitespace() {
+        if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            if let Some(command) = command_line_prefix(&cmdline) {
+                return Some(command);
+            }
+        }
+    }
+    None
+}
+
+fn command_line_prefix(cmdline: &[u8]) -> Option<String> {
+    let args: Vec<String> = cmdline
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| {
+            String::from_utf8_lossy(arg)
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect()
+        })
+        .collect();
+    let executable = std::path::Path::new(args.first()?).file_name()?;
+    let command = std::iter::once(executable.to_string_lossy().into_owned())
+        .chain(args.into_iter().skip(1))
+        .collect::<Vec<_>>()
+        .join(" ");
+    const MAX_COMMAND_CHARS: usize = 120;
+    let mut chars = command.chars();
+    let prefix: String = chars.by_ref().take(MAX_COMMAND_CHARS).collect();
+    Some(if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    })
+}
 
 /// Return the tmux session name for a given task id: `ab-<first 8 chars>`.
 pub fn session_name(task_id: &str) -> String {
@@ -999,6 +1106,49 @@ fn capture_visible_pane_target(target: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_activity_counts_windows_with_multiple_panes_once() {
+        let activity = parse_window_activity(
+            "ab-one\t0\tagent\tcodex\t0\nab-one\t1\tshell\tbash\t0\nab-one\t1\tshell\tnvim\t0\nab-two\t0\tagent\tkiro-cli\t0\n",
+        );
+        assert_eq!(activity["ab-one"].len(), 2);
+        assert_eq!(activity["ab-one"][1].commands, ["bash", "nvim"]);
+        assert_eq!(activity["ab-two"].len(), 1);
+    }
+
+    #[test]
+    fn command_line_prefix_shows_arguments_and_bounds_long_commands() {
+        assert_eq!(
+            command_line_prefix(b"/usr/bin/cargo\0test\0--workspace\0"),
+            Some("cargo test --workspace".into())
+        );
+        let long = format!("/bin/bash\0-c\0{}\0", "x".repeat(150));
+        let prefix = command_line_prefix(long.as_bytes()).unwrap();
+        assert!(prefix.starts_with("bash -c x"));
+        assert!(prefix.ends_with('…'));
+        assert_eq!(prefix.chars().count(), 121);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn running_shell_child_shows_command_arguments() {
+        let mut shell = Command::new("bash")
+            .args(["-c", "sleep 1; :"])
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut observed = None;
+        while Instant::now() < deadline {
+            observed = shell_child_command(shell.id());
+            if observed.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        shell.wait().unwrap();
+        assert_eq!(observed.as_deref(), Some("sleep 1"));
+    }
 
     #[test]
     fn session_name_truncates_long_id() {

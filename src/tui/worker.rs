@@ -59,7 +59,10 @@ pub enum WorkerUpdate {
         recovered: bool,
     },
     /// Fresh session-liveness map. Keyed by tmux session name.
-    Sessions(HashMap<String, bool>),
+    Sessions {
+        alive: HashMap<String, bool>,
+        windows: HashMap<String, Vec<tmux::WindowActivity>>,
+    },
     /// Fresh live-preview text for the given session. `session` lets the UI
     /// discard a stale capture if the selection changed in the meantime.
     Detail {
@@ -303,9 +306,7 @@ impl Worker {
         };
 
         self.refresh_sessions(&tasks);
-        let _ = self
-            .upd_tx
-            .send(WorkerUpdate::Sessions(self.session_alive.clone()));
+        self.send_sessions();
 
         self.detect_activity(&tasks);
     }
@@ -321,6 +322,17 @@ impl Worker {
             }
         }
         self.session_alive = map;
+    }
+
+    fn send_sessions(&self) {
+        let windows = tmux::list_window_activity()
+            .into_iter()
+            .filter(|(session, _)| self.session_alive.get(session) == Some(&true))
+            .collect();
+        let _ = self.upd_tx.send(WorkerUpdate::Sessions {
+            alive: self.session_alive.clone(),
+            windows,
+        });
     }
 
     /// Completion / resumption detection, mirroring the previous
@@ -363,9 +375,7 @@ impl Worker {
         // view stays consistent with the new task statuses.
         if let Ok(updated) = self.store.list_tasks() {
             self.refresh_sessions(&updated);
-            let _ = self
-                .upd_tx
-                .send(WorkerUpdate::Sessions(self.session_alive.clone()));
+            self.send_sessions();
         }
 
         let _ = self.upd_tx.send(WorkerUpdate::TasksChanged {

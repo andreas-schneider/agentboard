@@ -176,6 +176,7 @@ pub struct App {
 
     // Session alive cache (checked periodically, not every frame)
     pub session_alive: std::collections::HashMap<String, bool>,
+    pub session_windows: std::collections::HashMap<String, Vec<tmux::WindowActivity>>,
 
     // Background worker that performs all blocking tmux / process work off the
     // UI thread. `None` in unit tests, where no board loop is running.
@@ -221,6 +222,7 @@ impl App {
             last_refresh: now,
             last_detail_capture: now - REFRESH_INTERVAL, // force initial capture
             session_alive: std::collections::HashMap::new(),
+            session_windows: std::collections::HashMap::new(),
             worker: None,
             task_started_at: std::collections::HashMap::new(),
             notification: None,
@@ -362,6 +364,7 @@ impl App {
     /// once the worker is running it owns this map and pushes updates.
     pub fn check_sessions(&mut self) {
         let live: std::collections::HashSet<String> = tmux::list_sessions().into_iter().collect();
+        self.session_windows = tmux::list_window_activity();
         self.session_alive.clear();
         for task in &self.tasks {
             if let Some(ref session) = task.tmux_session {
@@ -450,8 +453,9 @@ impl App {
 
         for update in updates {
             match update {
-                super::worker::WorkerUpdate::Sessions(map) => {
-                    self.session_alive = map;
+                super::worker::WorkerUpdate::Sessions { alive, windows } => {
+                    self.session_alive = alive;
+                    self.session_windows = windows;
                 }
                 super::worker::WorkerUpdate::CleanupFinished {
                     id,
@@ -1271,6 +1275,7 @@ mod tests {
             last_refresh: Instant::now(),
             last_detail_capture: Instant::now(),
             session_alive: Default::default(),
+            session_windows: Default::default(),
             worker: None,
             task_started_at: Default::default(),
             notification: None,
