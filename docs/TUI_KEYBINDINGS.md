@@ -93,6 +93,13 @@ Each task session has two tmux windows: `agent` (window `0`) and `shell`
 to view the agent, and `Ctrl+b`, then `1` or `p` to view the shell. The
 mnemonic shortcuts `Ctrl+b`, then `a` (agent) or `s` (shell) do the same.
 
+The selected task's sidepane shows whether its tmux session is open, how many
+windows it has, and the command in each of the first three windows. For a
+shell window, the sidepane shows the start of a running child command (for
+example `cargo test --workspace`) when available; an idle shell shows `bash`.
+The count includes any extra windows you create. A window with split panes
+lists the distinct pane commands together.
+
 Press `q` or `Esc` to leave copy mode.
 
 ## Quick prompts

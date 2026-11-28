@@ -310,15 +310,6 @@ fn render_detail_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         }
     };
 
-    // Split inner area: metadata (top) | live preview (bottom)
-    let detail_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(if task.schedule.is_some() { 11 } else { 9 }),
-            Constraint::Min(0),
-        ])
-        .split(inner);
-
     // -- Metadata section --
     let short_id: String = task.id.chars().take(8).collect();
     let alive = app.is_session_alive(task);
@@ -355,10 +346,46 @@ fn render_detail_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         ]),
     ];
 
-    let directory_display = shorten_path(
-        &task.repo_path,
-        detail_chunks[0].width.saturating_sub(8) as usize,
-    );
+    let windows = task
+        .tmux_session
+        .as_ref()
+        .and_then(|session| app.session_windows.get(session));
+    let compact = inner.width < 30;
+    let session_summary = match alive {
+        Some(true) => match windows {
+            Some(windows) if compact => format!("1s · {}w", windows.len()),
+            Some(windows) => format!("1 session · {} windows", windows.len()),
+            None => "1 session · windows unavailable".to_owned(),
+        },
+        Some(false) if compact => "0s · ended".to_owned(),
+        Some(false) => "0 sessions · ended".to_owned(),
+        None if task.tmux_session.is_some() => "checking session".to_owned(),
+        None if compact => "0s".to_owned(),
+        None => "0 sessions".to_owned(),
+    };
+    meta_lines.push(Line::from(vec![
+        Span::styled("Tmux:  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(session_summary, Style::default().fg(Color::Cyan)),
+    ]));
+    if alive == Some(true) {
+        if let Some(windows) = windows {
+            for window in windows.iter().take(3) {
+                let command = window.commands.join(" + ");
+                meta_lines.push(Line::from(Span::styled(
+                    format!("  {} {} · {}", window.index, window.name, command),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+            if windows.len() > 3 {
+                meta_lines.push(Line::from(Span::styled(
+                    format!("  +{} more windows", windows.len() - 3),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+    }
+
+    let directory_display = shorten_path(&task.repo_path, inner.width.saturating_sub(8) as usize);
     meta_lines.push(Line::from(vec![
         Span::styled("Dir:   ", Style::default().fg(Color::DarkGray)),
         Span::styled(directory_display, Style::default().fg(Color::White)),
@@ -379,7 +406,7 @@ fn render_detail_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     if let Some(ref wt) = task.worktree_path {
-        let wt_display = shorten_path(wt, detail_chunks[0].width.saturating_sub(8) as usize);
+        let wt_display = shorten_path(wt, inner.width.saturating_sub(8) as usize);
         meta_lines.push(Line::from(vec![
             Span::styled(
                 if task.is_meta { "Work:  " } else { "Tree:  " },
@@ -418,9 +445,15 @@ fn render_detail_sidebar(frame: &mut Frame, app: &App, area: Rect) {
 
     // Separator
     meta_lines.push(Line::from(Span::styled(
-        "─".repeat(detail_chunks[0].width as usize),
+        "─".repeat(inner.width as usize),
         Style::default().fg(Color::DarkGray),
     )));
+
+    let metadata_height = (meta_lines.len() as u16).min(inner.height.saturating_sub(3));
+    let detail_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(metadata_height), Constraint::Min(0)])
+        .split(inner);
 
     let meta = Paragraph::new(meta_lines);
     frame.render_widget(meta, detail_chunks[0]);
@@ -1404,6 +1437,44 @@ mod tests {
     use crate::tui::app::{App, InputMode, PendingAction};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+
+    #[test]
+    fn task_sidepane_shows_session_window_count_and_commands() {
+        let store = TaskStore::open_in_memory().unwrap();
+        store.create_task("Inspect build", "", "/tmp/repo").unwrap();
+        let mut app = App::new(store, None).unwrap();
+        let session = "ab-test".to_owned();
+        app.tasks[0].tmux_session = Some(session.clone());
+        app.session_alive.insert(session.clone(), true);
+        app.session_windows.insert(
+            session,
+            vec![
+                crate::tmux::WindowActivity {
+                    index: "0".into(),
+                    name: "agent".into(),
+                    commands: vec!["codex".into()],
+                },
+                crate::tmux::WindowActivity {
+                    index: "1".into(),
+                    name: "shell".into(),
+                    commands: vec!["bash".into()],
+                },
+            ],
+        );
+        let backend = TestBackend::new(80, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| super::ui(frame, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("1 session · 2 windows"));
+        assert!(text.contains("0 agent · codex"));
+        assert!(text.contains("1 shell · bash"));
+    }
 
     #[test]
     fn confirmation_controls_remain_visible_with_long_branch() {
