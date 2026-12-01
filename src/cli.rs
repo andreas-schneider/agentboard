@@ -25,6 +25,11 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Manage prerequisites between existing tasks
+    Depends {
+        #[command(subcommand)]
+        command: DependencyCommands,
+    },
     /// Manage the user configuration
     Config {
         #[command(subcommand)]
@@ -140,6 +145,16 @@ pub enum Commands {
         #[arg(short, long)]
         description: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+pub enum DependencyCommands {
+    /// Make TASK wait for PREREQUISITE
+    Add { task: String, prerequisite: String },
+    /// Remove a prerequisite from TASK
+    Remove { task: String, prerequisite: String },
+    /// List TASK's prerequisites and tasks that depend on it
+    List { task: String },
 }
 
 #[derive(Subcommand)]

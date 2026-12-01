@@ -13,6 +13,9 @@ TUI.
 |---------|-------------|
 | `ab new "title" [--dir /path] [-d "details"] [--meta] [--at "time"]` | Create a backlog task; the working directory defaults to the current directory. Git directories get a worktree; other directories run directly. `--meta` supplies board/task-management context and, when no directory is supplied, an Agentboard-managed directory. `--repo` remains an alias for `--dir`. |
 | `ab schedule <id> (--at "time" or --clear)` | Set, change, or clear a scheduled start for a backlog task |
+| `ab depends add <task> <prerequisite>` | Make an existing task depend on another task |
+| `ab depends remove <task> <prerequisite>` | Remove a dependency |
+| `ab depends list <task>` | Show prerequisites and tasks that depend on it |
 | `ab start <id>` | Start a task; Git working directories get a worktree, while other directories run directly in an agent session |
 | `ab list` | List tasks |
 | `ab show <id>` | Show task details and recent agent output |
@@ -22,6 +25,23 @@ TUI.
 | `ab done <id>` | Mark a task done while preserving its session and worktree |
 
 Task IDs accept unique prefixes.
+
+## Task dependencies
+
+```bash
+ab depends add <implement-task> <design-task>
+ab depends list <implement-task>
+ab depends remove <implement-task> <design-task>
+```
+
+Dependencies are advisory. The board marks related tasks with a shared accent,
+shows their stage number, and counts direct prerequisites that are not Done.
+Parallel tasks share a stage number; the denominator is the number of stages
+in the connected graph. `ab show <id>` lists a task's direct prerequisites and
+dependents. Manual and scheduled starts remain available while prerequisites
+are outstanding. The existing Blocked lane still describes task or session
+state, independently of dependency readiness. Cycles and self-dependencies are
+rejected. Deleting a task removes its dependency links.
 
 ## Global options
 

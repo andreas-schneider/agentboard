@@ -1,6 +1,7 @@
 mod agent;
 mod cli;
 mod config;
+mod dependencies;
 mod orchestrator;
 mod prompts;
 mod schedule;
@@ -13,7 +14,7 @@ mod worktree;
 
 use anyhow::Result;
 use clap::Parser;
-use cli::{Cli, Commands};
+use cli::{Cli, Commands, DependencyCommands};
 use store::TaskStore;
 
 fn main() -> Result<()> {
@@ -73,6 +74,28 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Config { .. } => unreachable!("configuration commands are handled above"),
+        Commands::Depends { command } => match command {
+            DependencyCommands::Add { task, prerequisite } => {
+                let task = store.get_task(&task)?;
+                let prerequisite = store.get_task(&prerequisite)?;
+                store.add_dependency(&task.id, &prerequisite.id)?;
+                println!("{} now depends on {}", &task.id[..8], &prerequisite.id[..8]);
+            }
+            DependencyCommands::Remove { task, prerequisite } => {
+                let task = store.get_task(&task)?;
+                let prerequisite = store.get_task(&prerequisite)?;
+                store.remove_dependency(&task.id, &prerequisite.id)?;
+                println!(
+                    "Removed dependency {} → {}",
+                    &task.id[..8],
+                    &prerequisite.id[..8]
+                );
+            }
+            DependencyCommands::List { task } => {
+                let task = store.get_task(&task)?;
+                print_dependencies(&store, &task)?;
+            }
+        },
         Commands::New {
             title,
             working_directory,
@@ -227,6 +250,7 @@ fn main() -> Result<()> {
             println!("Task: {}", task.title);
             println!("ID: {}", task.id);
             println!("Status: {}", task.status);
+            print_dependencies(&store, &task)?;
             if let Some(schedule) = &task.schedule {
                 println!(
                     "Scheduled start: {} · {} / {}",
@@ -305,6 +329,34 @@ fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn print_dependencies(store: &TaskStore, task: &store::Task) -> Result<()> {
+    let tasks = store.list_tasks()?;
+    let edges = store.list_dependencies()?;
+    let view = dependencies::DependencyView::new(&tasks, &edges);
+    if let Some(card) = view.card(&task.id) {
+        println!("Dependency step: {}/{}", card.step, card.total_steps);
+    }
+    println!("Prerequisites:");
+    if view.prerequisites(&task.id).is_empty() {
+        println!("  (none)");
+    }
+    for id in view.prerequisites(&task.id) {
+        if let Some(related) = tasks.iter().find(|candidate| &candidate.id == id) {
+            println!("  {} [{}] {}", &id[..8], related.status, related.title);
+        }
+    }
+    println!("Dependents:");
+    if view.dependents(&task.id).is_empty() {
+        println!("  (none)");
+    }
+    for id in view.dependents(&task.id) {
+        if let Some(related) = tasks.iter().find(|candidate| &candidate.id == id) {
+            println!("  {} [{}] {}", &id[..8], related.status, related.title);
+        }
+    }
     Ok(())
 }
 

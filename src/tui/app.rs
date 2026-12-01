@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 
 use crate::config;
 use crate::orchestrator;
-use crate::store::{Task, TaskStatus, TaskStore};
+use crate::store::{Task, TaskDependency, TaskStatus, TaskStore};
 use crate::tmux;
 
 // ---------------------------------------------------------------------------
@@ -154,6 +154,7 @@ impl Notification {
 
 pub struct App {
     pub tasks: Vec<Task>,
+    pub dependencies: Vec<TaskDependency>,
     pub selected_column: usize,
     pub selected_row: usize,
     pub columns: Vec<TaskStatus>,
@@ -205,11 +206,13 @@ pub struct App {
 impl App {
     pub fn new(store: TaskStore, repo_filter: Option<String>) -> Result<Self> {
         let tasks = store.list_tasks()?;
+        let dependencies = store.list_dependencies()?;
         let now = Instant::now();
         let columns = config::board_lanes(&config::load()?)?;
         let show_keep = columns.contains(&TaskStatus::Keep);
         Ok(Self {
             tasks,
+            dependencies,
             selected_column: 0,
             selected_row: 0,
             columns,
@@ -503,10 +506,7 @@ impl App {
 
         if tasks_changed {
             // The worker changed task state in the store; reload our view.
-            if let Ok(tasks) = self.store.list_tasks() {
-                self.tasks = tasks;
-                self.clamp_row();
-            }
+            let _ = self.reload_board_data();
             // Clear grace entries for tasks that are no longer Running so the
             // worker stops considering them.
             let running: std::collections::HashSet<String> = self
@@ -537,7 +537,14 @@ impl App {
             if self.task_started_at.len() != before {
                 self.send_grace_to_worker();
             }
-            return Ok(self.apply_worker_updates());
+            let bell = self.apply_worker_updates();
+            if now.duration_since(self.last_refresh) >= REFRESH_INTERVAL {
+                // An external CLI write may briefly hold the database lock.
+                // Keep the board open and try again on the next refresh.
+                let _ = self.reload_board_data();
+                self.last_refresh = now;
+            }
+            return Ok(bell);
         }
 
         // Fallback (no worker): original synchronous behaviour.
@@ -559,8 +566,7 @@ impl App {
     /// worker-less path it performs the full synchronous cycle.
     pub fn refresh_now(&mut self) -> Result<()> {
         if self.worker.is_some() {
-            self.tasks = self.store.list_tasks()?;
-            self.clamp_row();
+            self.reload_board_data()?;
             self.send_grace_to_worker();
             self.request_detail_capture(true);
             return Ok(());
@@ -569,8 +575,7 @@ impl App {
     }
 
     fn refresh_now_with_activity(&mut self) -> Result<bool> {
-        self.tasks = self.store.list_tasks()?;
-        self.clamp_row();
+        self.reload_board_data()?;
         self.check_sessions();
         let bell = self.detect_activity()?;
         self.capture_detail_sync();
@@ -634,12 +639,20 @@ impl App {
         }
 
         if !events.is_empty() || !resumed.is_empty() {
-            self.tasks = self.store.list_tasks()?;
-            self.clamp_row();
+            self.reload_board_data()?;
             self.check_sessions();
         }
 
         Ok(!events.is_empty())
+    }
+
+    fn reload_board_data(&mut self) -> Result<()> {
+        let tasks = self.store.list_tasks()?;
+        let dependencies = self.store.list_dependencies()?;
+        self.tasks = tasks;
+        self.dependencies = dependencies;
+        self.clamp_row();
+        Ok(())
     }
 
     // -- Detail capture -----------------------------------------------------
@@ -1263,6 +1276,7 @@ mod tests {
                 keep_old,
                 keep_recent,
             ],
+            dependencies: vec![],
             selected_column: 0,
             selected_row: 0,
             columns: vec![],

@@ -106,6 +106,23 @@ pub struct TaskStore {
     conn: rusqlite::Connection,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskDependency {
+    pub dependent_id: String,
+    pub prerequisite_id: String,
+}
+
+const DEPENDENCIES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS task_dependencies (
+        dependent_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        prerequisite_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        PRIMARY KEY (dependent_id, prerequisite_id),
+        CHECK (dependent_id != prerequisite_id)
+    );
+    CREATE INDEX IF NOT EXISTS task_dependencies_by_prerequisite
+        ON task_dependencies(prerequisite_id);
+";
+
 /// Resources retained until deletion cleanup has been verified.
 #[derive(Clone, Debug)]
 pub struct PendingDeletion {
@@ -205,7 +222,8 @@ impl TaskStore {
 
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA busy_timeout=5000;",
+             PRAGMA busy_timeout=5000;
+             PRAGMA foreign_keys=ON;",
         )
         .context("failed to set database pragmas")?;
 
@@ -246,6 +264,7 @@ impl TaskStore {
             .context("failed to create pending_deletions table")?;
 
         conn.execute_batch(SCHEDULE_SCHEMA)?;
+        conn.execute_batch(DEPENDENCIES_SCHEMA)?;
 
         Ok(Self { conn })
     }
@@ -258,7 +277,8 @@ impl TaskStore {
 
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA busy_timeout=5000;",
+             PRAGMA busy_timeout=5000;
+             PRAGMA foreign_keys=ON;",
         )
         .context("failed to set database pragmas")?;
 
@@ -299,6 +319,7 @@ impl TaskStore {
             .context("failed to create pending_deletions table")?;
 
         conn.execute_batch(SCHEDULE_SCHEMA)?;
+        conn.execute_batch(DEPENDENCIES_SCHEMA)?;
 
         Ok(Self { conn })
     }
@@ -387,6 +408,61 @@ impl TaskStore {
             &self.conn,
             TransactionBehavior::Immediate,
         )?)
+    }
+
+    /// Add an edge from a task to work that must be completed first.
+    pub fn add_dependency(&self, dependent: &str, prerequisite: &str) -> Result<()> {
+        let tx = self.launch_transaction()?;
+        let dependent = self.get_task(dependent)?.id;
+        let prerequisite = self.get_task(prerequisite)?.id;
+        anyhow::ensure!(dependent != prerequisite, "A task cannot depend on itself");
+
+        let creates_cycle: bool = self.conn.query_row(
+            "WITH RECURSIVE ancestors(id) AS (
+                SELECT prerequisite_id FROM task_dependencies WHERE dependent_id = ?1
+                UNION
+                SELECT d.prerequisite_id FROM task_dependencies d
+                JOIN ancestors a ON d.dependent_id = a.id
+             ) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = ?2)",
+            params![prerequisite, dependent],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(!creates_cycle, "Dependency would create a cycle");
+
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO task_dependencies (dependent_id, prerequisite_id) VALUES (?1, ?2)",
+            params![dependent, prerequisite],
+        )?;
+        anyhow::ensure!(inserted == 1, "Dependency already exists");
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_dependency(&self, dependent: &str, prerequisite: &str) -> Result<()> {
+        let dependent = self.get_task(dependent)?.id;
+        let prerequisite = self.get_task(prerequisite)?.id;
+        let removed = self.conn.execute(
+            "DELETE FROM task_dependencies WHERE dependent_id = ?1 AND prerequisite_id = ?2",
+            params![dependent, prerequisite],
+        )?;
+        anyhow::ensure!(removed == 1, "Dependency does not exist");
+        Ok(())
+    }
+
+    pub fn list_dependencies(&self) -> Result<Vec<TaskDependency>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT dependent_id, prerequisite_id FROM task_dependencies
+             ORDER BY dependent_id, prerequisite_id",
+        )?;
+        let dependencies = stmt
+            .query_map([], |row| {
+                Ok(TaskDependency {
+                    dependent_id: row.get(0)?,
+                    prerequisite_id: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(dependencies)
     }
 
     pub fn set_schedule(&self, id: &str, schedule: Option<&Schedule>) -> Result<()> {
@@ -797,6 +873,28 @@ mod tests {
     /// Helper: create an in-memory store for testing.
     fn test_store() -> TaskStore {
         TaskStore::open_in_memory().expect("failed to open in-memory store")
+    }
+
+    #[test]
+    fn dependencies_reject_cycles_and_clean_up_on_task_deletion() {
+        let store = test_store();
+        let a = store.create_task("A", "", "/tmp").unwrap();
+        let b = store.create_task("B", "", "/tmp").unwrap();
+        let c = store.create_task("C", "", "/tmp").unwrap();
+        store.add_dependency(&b.id[..8], &a.id[..8]).unwrap();
+        store.add_dependency(&c.id, &b.id).unwrap();
+        assert!(store
+            .add_dependency(&a.id, &c.id)
+            .unwrap_err()
+            .to_string()
+            .contains("cycle"));
+        assert!(store.add_dependency(&a.id, &a.id).is_err());
+        assert!(store.add_dependency(&b.id, &a.id).is_err());
+        assert_eq!(store.list_dependencies().unwrap().len(), 2);
+        store.remove_dependency(&c.id, &b.id).unwrap();
+        assert_eq!(store.list_dependencies().unwrap().len(), 1);
+        store.remove_task_with_audit(&a, false).unwrap();
+        assert!(store.list_dependencies().unwrap().is_empty());
     }
 
     #[test]
