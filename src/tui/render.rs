@@ -271,18 +271,7 @@ fn render_columns(frame: &mut Frame, app: &App, dependencies: &DependencyView, a
                 };
                 let subtitle = dependency.map_or_else(
                     || schedule_or_id.clone(),
-                    |dependency| {
-                        format!(
-                            "{}/{} {}",
-                            dependency.step,
-                            dependency.total_steps,
-                            if dependency.waiting_on > 0 {
-                                format!("⏳{}", dependency.waiting_on)
-                            } else {
-                                "ready".to_owned()
-                            }
-                        )
-                    },
+                    |dependency| format!("{}/{}", dependency.step, dependency.total_steps),
                 );
                 let mut title_spans = Vec::new();
                 if let Some(dependency) = dependency {
@@ -302,6 +291,18 @@ fn render_columns(frame: &mut Frame, app: &App, dependencies: &DependencyView, a
                     Line::from(title_spans),
                     Line::from(Span::styled(subtitle, id_style)),
                 ];
+                if let Some(dependency) = dependency {
+                    if dependency.waiting_on > 0 {
+                        lines.push(Line::from(Span::styled(
+                            format!("Needs {}", dependency.waiting_on),
+                            if is_selected {
+                                id_style
+                            } else {
+                                Style::default().fg(Color::Yellow)
+                            },
+                        )));
+                    }
+                }
                 if dependency.is_some() && task.schedule.is_some() {
                     lines.push(Line::from(Span::styled(schedule_or_id, id_style)));
                 }
@@ -1541,7 +1542,8 @@ mod tests {
             .chunks(100)
             .map(|row| row.iter().map(|cell| cell.symbol()).collect())
             .collect();
-        assert!(rows.iter().any(|row| row.contains("2/2 ⏳")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("2/2")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("Needs 1")), "{rows:?}");
         assert!(
             rows.iter()
                 .any(|row| row.contains("needs ") && row.contains("Design")),

@@ -1,8 +1,8 @@
 # TUI and session keybindings
 
 Dependency-linked cards carry a shared colored mark. Their second line shows
-the stage (for example, `2/3`) and either `ready` or `⏳2` for two direct
-prerequisites that are not Done. The selected task's sidebar names its direct
+the stage (for example, `2/3`). Cards with unfinished direct prerequisites
+show a separate `Needs 2` line. The selected task's sidebar names its direct
 prerequisites and dependents. These cues do not change lane status or prevent a
 task from starting.
 
