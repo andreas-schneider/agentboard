@@ -342,6 +342,47 @@ impl App {
         }
     }
 
+    /// Restore the card associated with a session after task data has changed.
+    /// A session can outlive both the card's position and its visible lane.
+    pub fn select_task_by_id(&mut self, id: &str) {
+        if let Some((status, repo_path)) = self
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .map(|task| (task.status.clone(), task.repo_path.clone()))
+        {
+            if self
+                .repo_filter
+                .as_ref()
+                .is_some_and(|filter| *filter != repo_path)
+            {
+                self.repo_filter = None;
+            }
+            if !self.columns.contains(&status) {
+                self.columns.push(status.clone());
+                self.show_keep = self.columns.contains(&TaskStatus::Keep);
+            }
+            self.selected_column = self
+                .columns
+                .iter()
+                .position(|lane| *lane == status)
+                .unwrap();
+            if let Some(row) = self
+                .current_column_tasks()
+                .iter()
+                .position(|task| task.id == id)
+            {
+                self.selected_row = row;
+            } else {
+                self.clamp_row();
+            }
+        } else {
+            // The task may have been deleted while its session was attached.
+            self.clamp_row();
+        }
+        self.capture_detail();
+    }
+
     // -- Notifications ------------------------------------------------------
 
     pub fn notify(&mut self, n: Notification) {
@@ -1298,6 +1339,63 @@ mod tests {
         assert_eq!(ids(TaskStatus::Done), ["done-recent", "done-old"]);
         // Keep sorts like Done: most recently updated first.
         assert_eq!(ids(TaskStatus::Keep), ["keep-recent", "keep-old"]);
+    }
+
+    #[test]
+    fn returning_from_session_selects_task_after_lane_and_order_changes() {
+        let mut app = App::new(TaskStore::open_in_memory().unwrap(), None).unwrap();
+        app.columns = vec![TaskStatus::Running, TaskStatus::Blocked];
+        app.tasks = vec![
+            task(
+                "session-task",
+                TaskStatus::Running,
+                "2026-01-01",
+                "2026-01-02",
+            ),
+            task(
+                "other-task",
+                TaskStatus::Running,
+                "2026-01-01",
+                "2026-01-01",
+            ),
+        ];
+        assert_eq!(app.selected_task().unwrap().id, "session-task");
+
+        // A refresh can change the order without changing the lane.
+        app.tasks[1].updated_at = "2026-01-03".into();
+        assert_eq!(app.selected_task().unwrap().id, "other-task");
+        app.select_task_by_id("session-task");
+        assert_eq!(app.selected_task().unwrap().id, "session-task");
+
+        // The same task can also move into another, currently hidden lane.
+        app.tasks[0].status = TaskStatus::Keep;
+        app.select_task_by_id("session-task");
+        assert_eq!(app.selected_task().unwrap().id, "session-task");
+        assert_eq!(app.columns[app.selected_column], TaskStatus::Keep);
+        assert!(app.show_keep);
+
+        // An external edit can also move the task out of the active repo filter.
+        app.repo_filter = Some("/another/repo".into());
+        app.select_task_by_id("session-task");
+        assert!(app.repo_filter.is_none());
+        assert_eq!(app.selected_task().unwrap().id, "session-task");
+    }
+
+    #[test]
+    fn returning_from_deleted_session_clamps_selection() {
+        let mut app = App::new(TaskStore::open_in_memory().unwrap(), None).unwrap();
+        app.columns = vec![TaskStatus::Running];
+        app.tasks = vec![task(
+            "other-task",
+            TaskStatus::Running,
+            "2026-01-01",
+            "2026-01-01",
+        )];
+        app.selected_row = 3;
+
+        app.select_task_by_id("deleted-task");
+
+        assert_eq!(app.selected_task().unwrap().id, "other-task");
     }
 
     #[test]
