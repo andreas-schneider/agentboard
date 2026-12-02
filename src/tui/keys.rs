@@ -120,6 +120,7 @@ pub fn handle_normal_key(
                     | TaskStatus::Review
                     | TaskStatus::Done
                     | TaskStatus::Keep => {
+                        let task_id = task.id.clone();
                         let session_alive = task
                             .tmux_session
                             .as_ref()
@@ -136,6 +137,7 @@ pub fn handle_normal_key(
                                 let _ = app.refresh_now();
                             });
                             app.refresh_now()?;
+                            app.select_task_by_id(&task_id);
                             reenter_terminal(terminal, app)?;
                         } else {
                             // No live session — resume the configured harness and attach.
@@ -166,6 +168,7 @@ pub fn handle_normal_key(
                                                     let _ = app.refresh_now();
                                                 });
                                             app.refresh_now()?;
+                                            app.select_task_by_id(&task_id);
                                             reenter_terminal(terminal, app)?;
                                         } else {
                                             app.notify(Notification::warn(
