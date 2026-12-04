@@ -6,10 +6,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
+use crate::dependencies::DependencyView;
 use crate::prompts::QUICK_PROMPTS;
 use crate::store::TaskStatus;
 
-use super::app::{App, InputField, InputMode, REFRESH_INTERVAL};
+use super::app::{App, InputField, InputMode, PendingAction, REFRESH_INTERVAL};
 
 // ---------------------------------------------------------------------------
 // Main layout
@@ -17,6 +18,7 @@ use super::app::{App, InputField, InputMode, REFRESH_INTERVAL};
 
 pub fn ui(frame: &mut Frame, app: &App) {
     let size = frame.area();
+    let dependency_view = DependencyView::new(&app.tasks, &app.dependencies);
 
     // Main vertical layout: header(1) | body | action bar(1) | status bar(1)
     let main_chunks = Layout::default()
@@ -37,8 +39,8 @@ pub fn ui(frame: &mut Frame, app: &App) {
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(main_chunks[1]);
 
-    render_columns(frame, app, body_chunks[0]);
-    render_detail_sidebar(frame, app, body_chunks[1]);
+    render_columns(frame, app, &dependency_view, body_chunks[0]);
+    render_detail_sidebar(frame, app, &dependency_view, body_chunks[1]);
 
     render_action_bar(frame, app, main_chunks[2]);
     render_status_bar(frame, app, main_chunks[3]);
@@ -49,11 +51,13 @@ pub fn ui(frame: &mut Frame, app: &App) {
     }
 
     match &app.input_mode {
-        InputMode::NewTask { .. } => render_new_task_form(frame, app, size),
+        InputMode::TaskForm { .. } => render_task_form(frame, app, size),
         InputMode::EditTask { .. } => render_edit_task_form(frame, app, size),
+        InputMode::ScheduleTask { field, .. } => render_schedule_dialog(frame, field, size),
         InputMode::SendMessage { .. } => render_send_message(frame, app, size),
         InputMode::Confirm { .. } => render_confirm_dialog(frame, app, size),
         InputMode::QuickPrompts => render_quick_prompts(frame, app, size),
+        InputMode::ConfigureLanes { .. } => render_lane_config(frame, app, size),
         InputMode::Normal => {}
     }
 }
@@ -66,6 +70,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let backlog_count = app.tasks_in_column(&TaskStatus::Backlog).len();
     let running_count = app.tasks_in_column(&TaskStatus::Running).len();
     let blocked_count = app.tasks_in_column(&TaskStatus::Blocked).len();
+    let review_count = app.tasks_in_column(&TaskStatus::Review).len();
     let done_count = app.tasks_in_column(&TaskStatus::Done).len();
     let keep_count = app.tasks_in_column(&TaskStatus::Keep).len();
 
@@ -124,6 +129,11 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             Span::raw("")
         },
         Span::styled(
+            format!("◈ {} review", review_count),
+            Style::default().fg(Color::Blue),
+        ),
+        Span::raw("  "),
+        Span::styled(
             format!("✓ {} done", done_count),
             Style::default().fg(Color::Cyan),
         ),
@@ -137,6 +147,19 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
         ));
     }
 
+    let hidden_count = TaskStatus::all()
+        .iter()
+        .filter(|status| !app.columns.contains(status))
+        .map(|status| app.tasks_in_column(status).len())
+        .sum::<usize>();
+    if hidden_count > 0 {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            format!("… {} hidden (V)", hidden_count),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+
     let header = Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::DarkGray));
     frame.render_widget(header, area);
 }
@@ -145,7 +168,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 // Kanban columns
 // ---------------------------------------------------------------------------
 
-fn render_columns(frame: &mut Frame, app: &App, area: Rect) {
+fn render_columns(frame: &mut Frame, app: &App, dependencies: &DependencyView, area: Rect) {
     let constraints: Vec<Constraint> = app
         .columns
         .iter()
@@ -187,7 +210,12 @@ fn render_columns(frame: &mut Frame, app: &App, area: Rect) {
             .enumerate()
             .map(|(j, task)| {
                 let short_id: String = task.id.chars().take(8).collect();
-                let max_title_len = inner.width.saturating_sub(2) as usize;
+                let dependency = dependencies.card(&task.id);
+                let max_title_len =
+                    inner
+                        .width
+                        .saturating_sub(if dependency.is_some() { 4 } else { 2 })
+                        as usize;
                 let title_display = if task.is_meta {
                     format!(
                         "◆ {}",
@@ -229,16 +257,55 @@ fn render_columns(frame: &mut Frame, app: &App, area: Rect) {
                     Style::default().fg(Color::DarkGray)
                 };
 
-                let lines = vec![
-                    Line::from(vec![
-                        Span::styled(title_display, style),
-                        Span::styled(
-                            alive_indicator.to_string(),
-                            Style::default().fg(Color::Green),
-                        ),
-                    ]),
-                    Line::from(Span::styled(format!("[{}]", short_id), id_style)),
+                let schedule_or_id = match &task.schedule {
+                    Some(schedule) if schedule.error.is_some() => "Scheduled start failed".into(),
+                    Some(schedule) => chrono::DateTime::from_timestamp(schedule.at, 0)
+                        .map(|at| {
+                            format!(
+                                "Starts {}",
+                                at.with_timezone(&chrono::Local).format("%m-%d %H:%M")
+                            )
+                        })
+                        .unwrap_or_else(|| "Scheduled start".into()),
+                    None => format!("[{short_id}]"),
+                };
+                let subtitle = dependency.map_or_else(
+                    || schedule_or_id.clone(),
+                    |dependency| format!("{}/{}", dependency.step, dependency.total_steps),
+                );
+                let mut title_spans = Vec::new();
+                if let Some(dependency) = dependency {
+                    title_spans.push(Span::styled(
+                        "▌ ",
+                        Style::default().fg(dependency_color(dependency.color_index)),
+                    ));
+                }
+                title_spans.extend([
+                    Span::styled(title_display, style),
+                    Span::styled(
+                        alive_indicator.to_string(),
+                        Style::default().fg(Color::Green),
+                    ),
+                ]);
+                let mut lines = vec![
+                    Line::from(title_spans),
+                    Line::from(Span::styled(subtitle, id_style)),
                 ];
+                if let Some(dependency) = dependency {
+                    if dependency.waiting_on > 0 {
+                        lines.push(Line::from(Span::styled(
+                            format!("Needs {}", dependency.waiting_on),
+                            if is_selected {
+                                id_style
+                            } else {
+                                Style::default().fg(Color::Yellow)
+                            },
+                        )));
+                    }
+                }
+                if dependency.is_some() && task.schedule.is_some() {
+                    lines.push(Line::from(Span::styled(schedule_or_id, id_style)));
+                }
 
                 ListItem::new(lines)
             })
@@ -253,7 +320,7 @@ fn render_columns(frame: &mut Frame, app: &App, area: Rect) {
 // Detail sidebar
 // ---------------------------------------------------------------------------
 
-fn render_detail_sidebar(frame: &mut Frame, app: &App, area: Rect) {
+fn render_detail_sidebar(frame: &mut Frame, app: &App, dependencies: &DependencyView, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
@@ -276,12 +343,6 @@ fn render_detail_sidebar(frame: &mut Frame, app: &App, area: Rect) {
             return;
         }
     };
-
-    // Split inner area: metadata (top) | live preview (bottom)
-    let detail_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(9), Constraint::Min(0)])
-        .split(inner);
 
     // -- Metadata section --
     let short_id: String = task.id.chars().take(8).collect();
@@ -319,10 +380,82 @@ fn render_detail_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         ]),
     ];
 
-    let directory_display = shorten_path(
-        &task.repo_path,
-        detail_chunks[0].width.saturating_sub(8) as usize,
-    );
+    if let Some(card) = dependencies.card(&task.id) {
+        meta_lines.push(Line::from(vec![
+            Span::styled("Graph: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("▌", Style::default().fg(dependency_color(card.color_index))),
+            Span::raw(format!(" step {}/{}", card.step, card.total_steps)),
+            if card.waiting_on > 0 {
+                Span::styled(
+                    format!(" · waiting on {}", card.waiting_on),
+                    Style::default().fg(Color::Yellow),
+                )
+            } else {
+                Span::styled(" · ready", Style::default().fg(Color::Green))
+            },
+        ]));
+        for id in dependencies.prerequisites(&task.id) {
+            if let Some(related) = app.tasks.iter().find(|candidate| &candidate.id == id) {
+                meta_lines.push(Line::from(format!(
+                    "  needs {} [{}] {}",
+                    &id[..8],
+                    related.status,
+                    truncate_title(&related.title, inner.width.saturating_sub(22) as usize)
+                )));
+            }
+        }
+        for id in dependencies.dependents(&task.id) {
+            if let Some(related) = app.tasks.iter().find(|candidate| &candidate.id == id) {
+                meta_lines.push(Line::from(format!(
+                    "  before {} [{}] {}",
+                    &id[..8],
+                    related.status,
+                    truncate_title(&related.title, inner.width.saturating_sub(22) as usize)
+                )));
+            }
+        }
+    }
+
+    let windows = task
+        .tmux_session
+        .as_ref()
+        .and_then(|session| app.session_windows.get(session));
+    let compact = inner.width < 30;
+    let session_summary = match alive {
+        Some(true) => match windows {
+            Some(windows) if compact => format!("1s · {}w", windows.len()),
+            Some(windows) => format!("1 session · {} windows", windows.len()),
+            None => "1 session · windows unavailable".to_owned(),
+        },
+        Some(false) if compact => "0s · ended".to_owned(),
+        Some(false) => "0 sessions · ended".to_owned(),
+        None if task.tmux_session.is_some() => "checking session".to_owned(),
+        None if compact => "0s".to_owned(),
+        None => "0 sessions".to_owned(),
+    };
+    meta_lines.push(Line::from(vec![
+        Span::styled("Tmux:  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(session_summary, Style::default().fg(Color::Cyan)),
+    ]));
+    if alive == Some(true) {
+        if let Some(windows) = windows {
+            for window in windows.iter().take(3) {
+                let command = window.commands.join(" + ");
+                meta_lines.push(Line::from(Span::styled(
+                    format!("  {} {} · {}", window.index, window.name, command),
+                    Style::default().fg(Color::Gray),
+                )));
+            }
+            if windows.len() > 3 {
+                meta_lines.push(Line::from(Span::styled(
+                    format!("  +{} more windows", windows.len() - 3),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+    }
+
+    let directory_display = shorten_path(&task.repo_path, inner.width.saturating_sub(8) as usize);
     meta_lines.push(Line::from(vec![
         Span::styled("Dir:   ", Style::default().fg(Color::DarkGray)),
         Span::styled(directory_display, Style::default().fg(Color::White)),
@@ -343,7 +476,7 @@ fn render_detail_sidebar(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     if let Some(ref wt) = task.worktree_path {
-        let wt_display = shorten_path(wt, detail_chunks[0].width.saturating_sub(8) as usize);
+        let wt_display = shorten_path(wt, inner.width.saturating_sub(8) as usize);
         meta_lines.push(Line::from(vec![
             Span::styled(
                 if task.is_meta { "Work:  " } else { "Tree:  " },
@@ -351,6 +484,21 @@ fn render_detail_sidebar(frame: &mut Frame, app: &App, area: Rect) {
             ),
             Span::styled(wt_display, Style::default().fg(Color::White)),
         ]));
+    }
+
+    if let Some(schedule) = &task.schedule {
+        meta_lines.push(Line::from(format!(
+            "Starts {} · {} / {}",
+            crate::schedule::display(schedule.at),
+            schedule.config.agent,
+            schedule.config.profile
+        )));
+        if let Some(error) = &schedule.error {
+            meta_lines.push(Line::from(Span::styled(
+                format!("Start failed: {error}"),
+                Style::default().fg(Color::LightRed),
+            )));
+        }
     }
 
     // Time info
@@ -367,9 +515,15 @@ fn render_detail_sidebar(frame: &mut Frame, app: &App, area: Rect) {
 
     // Separator
     meta_lines.push(Line::from(Span::styled(
-        "─".repeat(detail_chunks[0].width as usize),
+        "─".repeat(inner.width as usize),
         Style::default().fg(Color::DarkGray),
     )));
+
+    let metadata_height = (meta_lines.len() as u16).min(inner.height.saturating_sub(3));
+    let detail_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(metadata_height), Constraint::Min(0)])
+        .split(inner);
 
     let meta = Paragraph::new(meta_lines);
     frame.render_widget(meta, detail_chunks[0]);
@@ -522,11 +676,15 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
         )]),
         Line::from(vec![
             Span::styled("  Enter       ", Style::default().fg(Color::Cyan)),
-            Span::raw("Start (backlog) / Attach (running/blocked/done)"),
+            Span::raw("Start (backlog) / Attach (running/blocked/review/done)"),
         ]),
         Line::from(vec![
             Span::styled("  s           ", Style::default().fg(Color::Cyan)),
             Span::raw("Start selected backlog task"),
+        ]),
+        Line::from(vec![
+            Span::styled("  t           ", Style::default().fg(Color::Cyan)),
+            Span::raw("Schedule or reschedule a backlog task"),
         ]),
         Line::from(vec![
             Span::styled("  e           ", Style::default().fg(Color::Cyan)),
@@ -546,7 +704,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("  D           ", Style::default().fg(Color::Cyan)),
-            Span::raw("Mark task as done"),
+            Span::raw("Advance Blocked → Review → Done"),
         ]),
         Line::from(vec![
             Span::styled("  k           ", Style::default().fg(Color::Cyan)),
@@ -554,11 +712,15 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("  v           ", Style::default().fg(Color::Cyan)),
-            Span::raw("Show / hide the Keep lane"),
+            Span::raw("Configure visible lanes and order"),
+        ]),
+        Line::from(vec![
+            Span::styled("  V           ", Style::default().fg(Color::Cyan)),
+            Span::raw("Show all lanes for this session"),
         ]),
         Line::from(vec![
             Span::styled("  R           ", Style::default().fg(Color::Cyan)),
-            Span::raw("Restart blocked/done task"),
+            Span::raw("Restart blocked/review/done task"),
         ]),
         Line::from(vec![
             Span::styled("  x           ", Style::default().fg(Color::Cyan)),
@@ -624,56 +786,119 @@ fn render_help_overlay(frame: &mut Frame, area: Rect) {
 // New task form overlay
 // ---------------------------------------------------------------------------
 
-fn render_new_task_form(frame: &mut Frame, app: &App, area: Rect) {
-    let overlay = centered_rect(60, 60, area);
+fn render_task_form(frame: &mut Frame, app: &App, area: Rect) {
+    let InputMode::TaskForm {
+        editing,
+        fields,
+        active_field,
+        is_meta,
+        ..
+    } = &app.input_mode
+    else {
+        return;
+    };
+    let (title, color) = if editing.is_some() {
+        (
+            " Edit Task (Enter: next/save, Esc/Ctrl+S: save) ",
+            Color::Cyan,
+        )
+    } else {
+        (
+            " New Task (Enter: next/save, Esc/Ctrl+S: save) ",
+            Color::Yellow,
+        )
+    };
+    let overlay = centered_rect(80, 90, area);
     frame.render_widget(Clear, overlay);
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow))
+        .border_style(Style::default().fg(color))
         .title(Span::styled(
-            " New Task (Tab/Arrows: navigate, Space: toggle, Enter/Esc: save) ",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
+            title,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
 
     let inner = block.inner(overlay);
     frame.render_widget(block, overlay);
 
-    if let InputMode::NewTask {
-        ref fields,
-        active_field,
-        is_meta,
-        ..
-    } = app.input_mode
-    {
-        let toggle_active = active_field == fields.len();
-        let fields_area = Rect {
-            height: inner.height.saturating_sub(2),
-            ..inner
-        };
-        render_task_form_fields(frame, fields, active_field, fields_area);
-        let toggle = if is_meta {
-            "[x] Meta task — adds Agentboard board/task context"
+    let toggle_active = *active_field == fields.len();
+    let fields_area = Rect {
+        height: inner.height.saturating_sub(3),
+        ..inner
+    };
+    render_task_form_fields(frame, fields, *active_field, fields_area);
+    let toggle = if *is_meta {
+        "[x] Meta task — adds Agentboard board/task context"
+    } else {
+        "[ ] Meta task — adds Agentboard board/task context"
+    };
+    frame.render_widget(
+        Paragraph::new(toggle).style(Style::default().fg(if toggle_active {
+            Color::Cyan
+        } else if *is_meta {
+            Color::Yellow
         } else {
-            "[ ] Meta task — adds Agentboard board/task context"
-        };
-        frame.render_widget(
-            Paragraph::new(toggle).style(Style::default().fg(if toggle_active {
-                Color::Cyan
-            } else if is_meta {
-                Color::Yellow
-            } else {
-                Color::DarkGray
-            })),
-            Rect {
-                y: inner.y + inner.height.saturating_sub(2),
-                height: 1,
-                ..inner
-            },
-        );
-    }
+            Color::DarkGray
+        })),
+        Rect {
+            y: inner.y + inner.height.saturating_sub(3),
+            height: 1,
+            ..inner
+        },
+    );
+    let field = &fields[3];
+    let original = editing.as_ref().and_then(|(_, schedule)| schedule.as_ref());
+    let original = original
+        .filter(|schedule| field.value.trim() == super::keys::schedule_input(Some(schedule)));
+    render_schedule_hint(
+        frame,
+        field,
+        original,
+        Rect {
+            y: inner.y + inner.height.saturating_sub(2),
+            height: inner.height.min(2),
+            ..inner
+        },
+    );
+}
+
+fn render_schedule_dialog(frame: &mut Frame, field: &InputField, area: Rect) {
+    let area = centered_rect(86, 45, area);
+    let block = Block::bordered().title(" Schedule start · Enter save · F4 clear · Esc cancel ");
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let chunks = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(inner);
+    render_task_form_fields(frame, std::slice::from_ref(field), 0, chunks[0]);
+    render_schedule_hint(frame, field, None, chunks[1]);
+}
+
+fn render_schedule_hint(
+    frame: &mut Frame,
+    field: &InputField,
+    original: Option<&crate::schedule::Schedule>,
+    area: Rect,
+) {
+    let preview = if let Some(schedule) = original {
+        format!(
+            "{} · {} / {}",
+            crate::schedule::display(schedule.at),
+            schedule.config.agent,
+            schedule.config.profile,
+        )
+    } else if field.value.trim().is_empty() {
+        crate::schedule::PLACEHOLDER.to_owned()
+    } else {
+        crate::schedule::preview(&field.value).unwrap_or_else(|error| error.to_string())
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from("F1 in 30 min · F2 in 2 hours · F3 tomorrow at 09:00 · F4 clear"),
+            Line::from(preview),
+        ]),
+        area,
+    );
 }
 
 /// Word-wrap `text` to `width` columns.
@@ -786,13 +1011,22 @@ fn render_task_form_fields(
     active_field: usize,
     inner: Rect,
 ) {
-    // Title and Working directory get a fixed single-line height; Details gets remaining space.
-    let constraints = vec![
-        Constraint::Length(3), // Title
-        Constraint::Length(3), // Working directory
-        Constraint::Min(5),    // Details — taller, with word-wrap
-        Constraint::Length(0), // absorb any leftover
-    ];
+    let constraints = fields
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            if index == 2 {
+                Constraint::Min(3)
+            } else {
+                Constraint::Length(3)
+            }
+        })
+        .chain([if fields.len() > 1 {
+            Constraint::Length(0)
+        } else {
+            Constraint::Min(0)
+        }])
+        .collect::<Vec<_>>();
     let field_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
@@ -920,30 +1154,18 @@ fn render_task_form_fields(
 }
 
 // ---------------------------------------------------------------------------
-// Edit task form overlay (same layout as new task, different title/color)
+// Title-only edit overlay
 // ---------------------------------------------------------------------------
 
 fn render_edit_task_form(frame: &mut Frame, app: &App, area: Rect) {
     let overlay = centered_rect(60, 50, area);
     frame.render_widget(Clear, overlay);
 
-    // Single-field (title-only) edits have nothing to tab between and no
-    // reason for a separate save chord, so show the simpler hint.
-    let single_field = matches!(
-        &app.input_mode,
-        InputMode::EditTask { fields, .. } if fields.len() <= 1
-    );
-    let title = if single_field {
-        " Edit Task (Enter: save, Esc: cancel) "
-    } else {
-        " Edit Task (Tab: next field, Ctrl+S: save, Esc: cancel) "
-    };
-
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan))
         .title(Span::styled(
-            title,
+            " Edit Task (Enter: next/save, Esc/Ctrl+S: save) ",
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -1007,22 +1229,68 @@ fn render_send_message(frame: &mut Frame, app: &App, area: Rect) {
 // ---------------------------------------------------------------------------
 
 fn render_confirm_dialog(frame: &mut Frame, app: &App, area: Rect) {
-    let overlay = centered_rect(50, 15, area);
+    // Reserve a full row for the controls, even when a long branch name wraps.
+    let width = area.width.saturating_sub(4).min(90);
+    let height = area.height.saturating_sub(2).min(7);
+    let overlay = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
     frame.render_widget(Clear, overlay);
 
-    if let InputMode::Confirm { ref prompt, .. } = app.input_mode {
+    if let InputMode::Confirm {
+        ref prompt,
+        ref action,
+    } = app.input_mode
+    {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Red))
             .title(Span::styled(
-                " Confirm ",
+                match action {
+                    PendingAction::DeleteTask(_) => " Delete anyway? ",
+                    PendingAction::KillTask(_) => " Confirm kill ",
+                },
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ));
 
-        let p = Paragraph::new(prompt.as_str())
-            .block(block)
+        let inner = block.inner(overlay);
+        frame.render_widget(block, overlay);
+        let message_area = Rect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            inner.height.saturating_sub(1),
+        );
+        let controls_area = Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(1),
+            inner.width,
+            inner.height.min(1),
+        );
+        let message = Paragraph::new(prompt.as_str())
+            .wrap(Wrap { trim: true })
             .style(Style::default().fg(Color::White));
-        frame.render_widget(p, overlay);
+        frame.render_widget(message, message_area);
+        let controls = Paragraph::new(Line::from(vec![
+            Span::styled(
+                "y",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" yes   "),
+            Span::styled(
+                "n",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" no"),
+        ]));
+        frame.render_widget(controls, controls_area);
     }
 }
 
@@ -1104,6 +1372,59 @@ fn render_quick_prompts(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 // ---------------------------------------------------------------------------
+// Lane configuration overlay
+// ---------------------------------------------------------------------------
+
+fn render_lane_config(frame: &mut Frame, app: &App, area: Rect) {
+    let overlay = centered_rect(62, 58, area);
+    frame.render_widget(Clear, overlay);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(Span::styled(
+            " Configure board lanes ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(overlay);
+    frame.render_widget(block, overlay);
+
+    let InputMode::ConfigureLanes { lanes, selected } = &app.input_mode else {
+        return;
+    };
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            " Space toggle · ↑↓ select · Shift+↑↓ reorder · a show all · Enter save · Esc cancel",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(""),
+    ];
+    for (index, lane) in lanes.iter().enumerate() {
+        let marker = if lane.visible { "x" } else { " " };
+        let count = app.tasks_in_column(&lane.status).len();
+        let line_style = if index == *selected {
+            Style::default()
+                .fg(Color::Black)
+                .bg(color_for_status(&lane.status))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {} ", marker), line_style),
+            Span::styled(format!(" {:<8} ", lane.status), line_style),
+            Span::styled(format!("{} tasks", count), line_style),
+        ]));
+    }
+
+    let paragraph = Paragraph::new(lines).style(Style::default().fg(Color::White));
+    frame.render_widget(paragraph, inner);
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -1112,9 +1433,24 @@ pub fn color_for_status(status: &TaskStatus) -> Color {
         TaskStatus::Backlog => Color::Gray,
         TaskStatus::Running => Color::Green,
         TaskStatus::Blocked => Color::Yellow,
+        TaskStatus::Review => Color::Blue,
         TaskStatus::Done => Color::Cyan,
         TaskStatus::Keep => Color::Magenta,
     }
+}
+
+fn dependency_color(index: usize) -> Color {
+    const COLORS: [Color; 8] = [
+        Color::LightBlue,
+        Color::LightMagenta,
+        Color::LightGreen,
+        Color::LightCyan,
+        Color::LightYellow,
+        Color::LightRed,
+        Color::Blue,
+        Color::Magenta,
+    ];
+    COLORS[index % COLORS.len()]
 }
 
 /// Center a rectangle with the given percentage width and height inside `r`.
@@ -1180,7 +1516,115 @@ fn shorten_path(path: &str, max_len: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{cursor_row_col, wrap_text};
+    use super::{cursor_row_col, render_confirm_dialog, wrap_text};
+    use crate::store::TaskStore;
+    use crate::tui::app::{App, InputMode, PendingAction};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn dependency_card_and_sidebar_show_stage_and_waiting_prerequisite() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let prerequisite = store.create_task("Design", "", "/tmp/repo").unwrap();
+        let dependent = store.create_task("Implement", "", "/tmp/repo").unwrap();
+        store
+            .add_dependency(&dependent.id, &prerequisite.id)
+            .unwrap();
+        let mut app = App::new(store, None).unwrap();
+        app.selected_row = 1;
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| super::ui(frame, &app)).unwrap();
+        let rows: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(100)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(rows.iter().any(|row| row.contains("2/2")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("Needs 1")), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("needs ") && row.contains("Design")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("waiting on 1")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn task_sidepane_shows_session_window_count_and_commands() {
+        let store = TaskStore::open_in_memory().unwrap();
+        store.create_task("Inspect build", "", "/tmp/repo").unwrap();
+        let mut app = App::new(store, None).unwrap();
+        let session = "ab-test".to_owned();
+        app.tasks[0].tmux_session = Some(session.clone());
+        app.session_alive.insert(session.clone(), true);
+        app.session_windows.insert(
+            session,
+            vec![
+                crate::tmux::WindowActivity {
+                    index: "0".into(),
+                    name: "agent".into(),
+                    commands: vec!["codex".into()],
+                },
+                crate::tmux::WindowActivity {
+                    index: "1".into(),
+                    name: "shell".into(),
+                    commands: vec!["bash".into()],
+                },
+            ],
+        );
+        let backend = TestBackend::new(80, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| super::ui(frame, &app)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("1 session · 2 windows"));
+        assert!(text.contains("0 agent · codex"));
+        assert!(text.contains("1 shell · bash"));
+    }
+
+    #[test]
+    fn confirmation_controls_remain_visible_with_long_branch() {
+        let mut app = App::new(TaskStore::open_in_memory().unwrap(), None).unwrap();
+        app.input_mode = InputMode::Confirm {
+            prompt: format!(
+                "⚠ Branch '{}' has unmerged work!",
+                "long-branch-name-".repeat(5)
+            ),
+            action: PendingAction::DeleteTask("12345678".into()),
+        };
+
+        for (width, height) in [(80, 24), (60, 16), (40, 10)] {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| render_confirm_dialog(frame, &app, frame.area()))
+                .unwrap();
+            let rows: Vec<String> = terminal
+                .backend()
+                .buffer()
+                .content()
+                .chunks(width as usize)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                .collect();
+            assert!(
+                rows.iter().any(|row| row.contains("Delete anyway?")),
+                "{rows:?}"
+            );
+            assert!(rows.iter().any(|row| row.contains("y yes")), "{rows:?}");
+            assert!(rows.iter().any(|row| row.contains("n no")), "{rows:?}");
+        }
+    }
 
     /// Reconstruct a flat char list from wrapped lines by walking each line at
     /// its start byte. Used to sanity-check that cursor mapping lands on the

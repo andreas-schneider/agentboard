@@ -1,9 +1,12 @@
 mod agent;
 mod cli;
 mod config;
+mod dependencies;
 mod orchestrator;
 mod prompts;
+mod schedule;
 mod setup;
+mod skills;
 mod store;
 mod tmux;
 mod tui;
@@ -11,7 +14,7 @@ mod worktree;
 
 use anyhow::Result;
 use clap::Parser;
-use cli::{Cli, Commands};
+use cli::{Cli, Commands, DependencyCommands};
 use store::TaskStore;
 
 fn main() -> Result<()> {
@@ -31,6 +34,7 @@ fn main() -> Result<()> {
             }
             cli::ConfigCommands::Show => {
                 let cfg = config::load()?;
+                let board_lanes = config::board_lanes(&cfg)?;
                 let effective = config::effective(&cfg, None)?;
                 println!(
                     "Config: {}",
@@ -46,6 +50,7 @@ fn main() -> Result<()> {
                     effective.args,
                     effective.resume_args
                 );
+                println!("Board lanes: {:?}", board_lanes);
                 if effective.profile == "unattended" {
                     println!(
                         "WARNING: unattended mode disables normal agent approvals or sandboxing."
@@ -54,6 +59,7 @@ fn main() -> Result<()> {
             }
             cli::ConfigCommands::Check => {
                 let cfg = config::load()?;
+                config::board_lanes(&cfg)?;
                 let effective = config::effective(&cfg, None)?;
                 println!(
                     "Configuration is valid ({} / {}).",
@@ -64,59 +70,87 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    if matches!(
-        &cli.command,
-        Commands::Board { .. } | Commands::Start { .. }
-    ) {
-        let cfg = config::load()?;
-        let effective = config::effective(&cfg, None)?;
-        if !config::program_available(&effective.program) {
-            let config_path = config::path()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "your user configuration file".to_owned());
-            anyhow::bail!(
-                "Configured agent CLI '{}' (agent '{}') was not found on PATH. Install it, make sure it is executable, or update '{}' ([agents.{}.program]). Currently supported CLIs are kiro-cli, codex, copilot, and pi.",
-                effective.program,
-                effective.agent,
-                config_path,
-                effective.agent
-            );
-        }
-    }
-
     let store = TaskStore::open()?;
 
     match cli.command {
         Commands::Config { .. } => unreachable!("configuration commands are handled above"),
+        Commands::Depends { command } => match command {
+            DependencyCommands::Add { task, prerequisite } => {
+                let task = store.get_task(&task)?;
+                let prerequisite = store.get_task(&prerequisite)?;
+                store.add_dependency(&task.id, &prerequisite.id)?;
+                println!("{} now depends on {}", &task.id[..8], &prerequisite.id[..8]);
+            }
+            DependencyCommands::Remove { task, prerequisite } => {
+                let task = store.get_task(&task)?;
+                let prerequisite = store.get_task(&prerequisite)?;
+                store.remove_dependency(&task.id, &prerequisite.id)?;
+                println!(
+                    "Removed dependency {} → {}",
+                    &task.id[..8],
+                    &prerequisite.id[..8]
+                );
+            }
+            DependencyCommands::List { task } => {
+                let task = store.get_task(&task)?;
+                print_dependencies(&store, &task)?;
+            }
+        },
         Commands::New {
             title,
             working_directory,
             description,
             meta,
+            at,
         } => {
             let desc = description.as_deref().unwrap_or(&title);
-            let task = if meta {
-                let workspace = match working_directory {
-                    Some(path) => path,
-                    None => orchestrator::suggested_meta_workspace()?,
-                };
-                store.create_task_with_meta(&title, desc, &workspace, true)?
-            } else {
-                let working_directory = working_directory.unwrap_or_else(|| {
-                    std::env::current_dir()
-                        .expect("Failed to get current directory")
-                        .to_string_lossy()
-                        .to_string()
-                });
-                store.create_task(&title, desc, &working_directory)?
+            let workspace = match working_directory {
+                Some(path) => path,
+                None if meta => orchestrator::suggested_meta_workspace()?,
+                None => std::env::current_dir()?.to_string_lossy().into_owned(),
             };
+            let schedule = schedule::prepare(at.as_deref().unwrap_or_default())?;
+            let task = store.create_scheduled_task(&title, desc, &workspace, meta, schedule)?;
             println!("Created task: {} ({})", task.title, &task.id[..8]);
+            if let Some(schedule) = task.schedule {
+                println!(
+                    "Starts {} · {} / {}",
+                    schedule::display(schedule.at),
+                    schedule.config.agent,
+                    schedule.config.profile
+                );
+            }
         }
+        Commands::Schedule { task_id, at, clear } => {
+            let task = store.get_task(&task_id)?;
+            anyhow::ensure!(
+                task.status == store::TaskStatus::Backlog,
+                "Only backlog tasks can be scheduled"
+            );
+            if clear {
+                store.set_schedule(&task.id, None)?;
+                println!("Cleared scheduled start for {}", &task.id[..8]);
+            } else {
+                let schedule = schedule::prepare(at.as_deref().unwrap_or_default())?
+                    .ok_or_else(|| anyhow::anyhow!("Specify a future start time"))?;
+                store.set_schedule(&task.id, Some(&schedule))?;
+                println!(
+                    "Starts {} · {} / {}",
+                    schedule::display(schedule.at),
+                    schedule.config.agent,
+                    schedule.config.profile
+                );
+            }
+        }
+        Commands::Scheduler { once } => schedule::run(&store, once)?,
         Commands::Start {
             task_id,
             skip_setup,
         } => {
             let task = store.get_task(&task_id)?;
+            if task.schedule.is_none() {
+                check_agent_program()?;
+            }
             let updated = orchestrator::start_task_with_options(&store, &task, skip_setup)?;
             println!(
                 "Started task {} in tmux session '{}'",
@@ -154,7 +188,11 @@ fn main() -> Result<()> {
                 println!(
                     "{:<10} {:<12} {:<40} {}",
                     short_id,
-                    task.status.to_string(),
+                    match &task.schedule {
+                        Some(schedule) if schedule.error.is_some() => "Start failed".into(),
+                        Some(_) => "Scheduled".into(),
+                        None => task.status.to_string(),
+                    },
                     title,
                     task.repo_path
                 );
@@ -185,6 +223,12 @@ fn main() -> Result<()> {
             tmux::attach_session(session)?;
         }
         Commands::Board { repo } => {
+            if store.has_pending_schedules()? {
+                if let Err(error) = schedule::ensure_worker() {
+                    eprintln!("Could not restart scheduler: {error:#}");
+                }
+            }
+            check_agent_program()?;
             // Resolve repo path to absolute if provided
             let repo_filter = repo.map(|r| {
                 std::path::Path::new(&r)
@@ -206,6 +250,18 @@ fn main() -> Result<()> {
             println!("Task: {}", task.title);
             println!("ID: {}", task.id);
             println!("Status: {}", task.status);
+            print_dependencies(&store, &task)?;
+            if let Some(schedule) = &task.schedule {
+                println!(
+                    "Scheduled start: {} · {} / {}",
+                    schedule::display(schedule.at),
+                    schedule.config.agent,
+                    schedule.config.profile
+                );
+                if let Some(error) = &schedule.error {
+                    println!("Scheduled launch failed: {error}");
+                }
+            }
             println!(
                 "Agent: {}",
                 task.agent_cli.as_deref().unwrap_or("not started")
@@ -273,5 +329,51 @@ fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn print_dependencies(store: &TaskStore, task: &store::Task) -> Result<()> {
+    let tasks = store.list_tasks()?;
+    let edges = store.list_dependencies()?;
+    let view = dependencies::DependencyView::new(&tasks, &edges);
+    if let Some(card) = view.card(&task.id) {
+        println!("Dependency step: {}/{}", card.step, card.total_steps);
+    }
+    println!("Prerequisites:");
+    if view.prerequisites(&task.id).is_empty() {
+        println!("  (none)");
+    }
+    for id in view.prerequisites(&task.id) {
+        if let Some(related) = tasks.iter().find(|candidate| &candidate.id == id) {
+            println!("  {} [{}] {}", &id[..8], related.status, related.title);
+        }
+    }
+    println!("Dependents:");
+    if view.dependents(&task.id).is_empty() {
+        println!("  (none)");
+    }
+    for id in view.dependents(&task.id) {
+        if let Some(related) = tasks.iter().find(|candidate| &candidate.id == id) {
+            println!("  {} [{}] {}", &id[..8], related.status, related.title);
+        }
+    }
+    Ok(())
+}
+
+fn check_agent_program() -> Result<()> {
+    let cfg = config::load()?;
+    let effective = config::effective(&cfg, None)?;
+    if !config::program_available(&effective.program) {
+        let config_path = config::path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "your user configuration file".to_owned());
+        anyhow::bail!(
+                "Configured agent CLI '{}' (agent '{}') was not found on PATH. Install it, make sure it is executable, or update '{}' ([agents.{}.program]). Currently supported CLIs are kiro-cli, codex, and copilot.",
+                effective.program,
+                effective.agent,
+                config_path,
+                effective.agent
+            );
+    }
     Ok(())
 }

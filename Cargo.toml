@@ -11,6 +11,7 @@ keywords = ["ai", "agents", "tui", "tmux", "git"]
 categories = ["command-line-utilities", "development-tools"]
 include = [
     "src/**",
+    "skills/**",
     "Cargo.toml",
     "Cargo.lock",
     "README.md",
@@ -33,7 +34,7 @@ ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 crossterm = "0.29"
 
 # Storage
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 # Utilities
 chrono = "0.4"

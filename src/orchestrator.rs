@@ -1,6 +1,7 @@
 use crate::agent;
 use crate::setup;
-use crate::store::{Task, TaskStatus, TaskStore};
+use crate::skills;
+use crate::store::{PendingDeletion, Task, TaskStatus, TaskStore};
 use crate::tmux;
 use crate::worktree;
 use anyhow::{Context, Result};
@@ -27,6 +28,12 @@ fn harness_for_task(store: &TaskStore, task: &Task) -> Box<dyn agent::AgentHarne
         .as_deref()
         .and_then(agent::harness_for)
         .unwrap_or_else(agent::default_harness)
+}
+
+/// A live interactive process can be idle. Require current work indicators
+/// as well as a live agent so restored scrollback cannot restart a task.
+fn agent_is_working(harness: &dyn agent::AgentHarness, visible: &str, present: bool) -> bool {
+    present && harness.is_active(visible)
 }
 
 // ---------------------------------------------------------------------------
@@ -98,26 +105,15 @@ impl CompletionEvent {
 /// For each detected completion, the task is moved to `Blocked` in the store
 /// and a [`CompletionEvent`] is returned.
 ///
-/// `grace_task_ids` is the set of task IDs that were recently started/restarted
-/// and should skip Tier 2–4 detection (the agent CLI hasn't had time to
-/// launch yet, so idle-prompt and process checks would false-positive).
-/// Tier 1 (session dead) is always checked regardless of grace period.
+/// Launching a CLI no longer marks a task Running; only observed work does.
+/// Completion therefore needs no launch grace period.
 pub fn check_completions(
     store: &TaskStore,
     running_tasks: &[Task],
     session_alive: &std::collections::HashMap<String, bool>,
-    grace_task_ids: &std::collections::HashSet<String>,
+    _grace_task_ids: &std::collections::HashSet<String>,
 ) -> Vec<CompletionEvent> {
     let mut events = Vec::new();
-
-    // DB-level grace period — a secondary safety net independent of
-    // tui::app::TASK_START_GRACE_PERIOD (which tracks in-memory Instants).
-    // This covers tasks started by *other* `ab` processes whose in-memory
-    // tracker we don't have access to.  Intentionally longer than the TUI
-    // constant to be conservative.
-    const DB_GRACE_PERIOD_SECS: i64 = 30;
-
-    let now_utc = chrono::Utc::now();
 
     for task in running_tasks {
         // Setup runs in the task's tmux session before the agent is launched.
@@ -147,20 +143,18 @@ pub fn check_completions(
                 continue;
             }
 
-            // Tier 2–4: Skip during grace period.
-            if grace_task_ids.contains(&task.id) {
+            // Capture the visible pane content once — used by Tiers 2, 3.
+            let Ok(visible) = tmux::capture_visible_pane(session) else {
+                continue;
+            };
+            // Old exit markers can remain in scrollback after another turn
+            // starts. Current work takes precedence over historical output.
+            let agent_present = tmux::pane_pid(session)
+                .ok()
+                .map(|pid| tmux::has_agent_descendant(pid, process_needle));
+            if agent_is_working(harness.as_ref(), &visible, agent_present == Some(true)) {
                 continue;
             }
-
-            if let Ok(updated_at) = chrono::DateTime::parse_from_rfc3339(&task.updated_at) {
-                let age = now_utc.signed_duration_since(updated_at);
-                if age.num_seconds() < DB_GRACE_PERIOD_SECS {
-                    continue;
-                }
-            }
-
-            // Capture the visible pane content once — used by Tiers 2, 3.
-            let visible = tmux::capture_visible_pane(session).unwrap_or_default();
 
             // Tier 2: Exit marker — the wrapped command printed AB_AGENT_EXIT:
             if visible.contains(agent::EXIT_MARKER) {
@@ -215,7 +209,7 @@ pub fn check_completions(
 // Blocked → Running resumption detection
 // ---------------------------------------------------------------------------
 
-/// Check blocked (or done) tasks for signs that the agent is working again.
+/// Check tasks in any non-Running lane for signs of actual agent work.
 ///
 /// When a user attaches to a tmux session directly and gives the agent more
 /// work (bypassing `send_message`), or presses Enter to start the agent on a
@@ -241,7 +235,10 @@ pub fn check_blocked_resumptions(
             }
 
             if let Ok(visible) = tmux::capture_visible_pane(session) {
-                if harness.is_active(&visible) {
+                let agent_present = tmux::pane_pid(session)
+                    .map(|pid| tmux::has_agent_descendant(pid, harness.process_name()))
+                    .unwrap_or(false);
+                if agent_is_working(harness.as_ref(), &visible, agent_present) {
                     let _ = store.update_status(&task.id, TaskStatus::Running);
                     resumed.push(task.id.clone());
                 }
@@ -350,6 +347,17 @@ pub fn restore_orphaned_tasks(store: &TaskStore) -> Result<RestoreResult> {
             }
         }
 
+        let harness = harness_for_task(store, task);
+        if let Err(e) = skills::install_board_skill(harness.name()) {
+            eprintln!(
+                "[restore] Failed to install board skill for {}: {}",
+                short_id, e
+            );
+            let _ = store.update_status(&task.id, TaskStatus::Blocked);
+            result.failed.push(task.id.clone());
+            continue;
+        }
+
         // 1. Create new tmux session
         if let Err(e) = tmux::create_session(&session, &wt_path) {
             eprintln!(
@@ -378,7 +386,6 @@ pub fn restore_orphaned_tasks(store: &TaskStore) -> Result<RestoreResult> {
         }
 
         // 4. Re-launch the agent using the harness's resume behavior
-        let harness = harness_for_task(store, task);
         let prompt = build_prompt(task);
         let cmd = harness.resume_command(&prompt);
         if let Err(e) = tmux::send_command(&session, &cmd) {
@@ -391,6 +398,7 @@ pub fn restore_orphaned_tasks(store: &TaskStore) -> Result<RestoreResult> {
 
         // 5. Update the task in the DB (ensure session name is correct)
         let mut updated = task.clone();
+        updated.status = TaskStatus::Blocked;
         updated.tmux_session = Some(session.clone());
         updated.agent_cli = Some(harness.name().to_owned());
         if let Err(e) = store.update_task(&updated) {
@@ -436,14 +444,17 @@ This workspace is for board operations, not the Agentboard source repository. Do
 Use the non-interactive `ab` CLI to inspect and operate on the board. Do not run `ab board`: its TUI is for human operators.\n\n\
 * `ab list` — list tasks and statuses.\n\
 * `ab show <id>` — inspect a task and recent output.\n\
-* `ab new \"title\" [-d \"description\"] [--dir <path>] [--meta]` — create a task.\n\
-* `ab start <id>` — start a backlog task.\n\
+* `ab depends add <task> <prerequisite>` / `ab depends remove <task> <prerequisite>` / `ab depends list <task>` — manage direct task prerequisites.\n\
+* `ab new \"title\" [-d \"description\"] [--dir <path>] [--meta] [--at \"time\"]` — create a task, optionally with a scheduled start.\n\
+* `ab schedule <id> --at \"time\"` / `ab schedule <id> --clear` — set or clear a scheduled start for a backlog task.\n\
+* `ab start <id>` — start a backlog task immediately.\n\
 * `ab attach <id>` — attach to another task's live session.\n\
 * `ab edit <id> [-t \"title\"] [-d \"description\"] [--dir <path>]` — edit a backlog task.\n\
 * `ab kill <id>` — stop a running task and mark it Blocked.\n\
 * `ab done <id>` — mark a task Done.\n\
 * `ab config show` / `ab config check` — inspect or validate configuration.\n\n\
-Task IDs accept unique prefixes. Statuses are Backlog, Running, Blocked, and Done.\n\n\
+Task IDs accept unique prefixes. Statuses are Backlog, Running, Blocked, Review, and Done. Agent completion moves tasks to Blocked; review them before moving them to Done.\n\n\
+Dependencies are advisory: unfinished prerequisites are visible but do not prevent manual or scheduled starts. Only Done satisfies a prerequisite.\n\n\
 ## Operating rules\n\n\
 Inspect a task with `ab show` before changing it. Preserve working-directory paths when creating or editing tasks. Do not delete tasks, kill sessions, modify Agentboard configuration, or bulk-change tasks unless the user explicitly asks. Do not mark a task Done merely because it was inspected; mark it Done only when its requested work is complete.\n\n\
 The current agent session is already owned by this task. It runs in tmux with an `agent` window and a `shell` window. You can inspect the session with `tmux display-message -p '#S'`, `tmux list-windows`, or `tmux capture-pane -p -S -100`. Do not kill or detach the current session unless explicitly asked.\n\n\
@@ -534,6 +545,69 @@ fn restart_execution_path(task: &Task) -> Result<(String, bool)> {
 
 /// Start a task, optionally skipping repository setup.
 pub fn start_task_with_options(store: &TaskStore, task: &Task, skip_setup: bool) -> Result<Task> {
+    let transaction = store.launch_transaction()?;
+    let task = store.get_task(&task.id)?;
+    anyhow::ensure!(
+        task.status == TaskStatus::Backlog,
+        "Only backlog tasks can be started"
+    );
+    let config = task.schedule.as_ref().map(|schedule| &schedule.config);
+    let updated = launch_task(store, &task, skip_setup, config)?;
+    commit_launch(transaction, &updated)?;
+    Ok(updated)
+}
+
+pub fn start_scheduled_task(store: &TaskStore, id: &str) -> Result<()> {
+    let transaction = store.launch_transaction()?;
+    // The task can be rescheduled, moved, or deleted after the due list was read.
+    if store.schedule_is_due(id, chrono::Utc::now().timestamp())? {
+        let task = store.get_task(id)?;
+        let schedule = task.schedule.as_ref().context("Missing task schedule")?;
+        match launch_task(store, &task, false, Some(&schedule.config)) {
+            Ok(updated) => return commit_launch(transaction, &updated),
+            Err(error) => store.fail_schedule(id, &format!("{error:#}"))?,
+        }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+fn commit_launch(transaction: rusqlite::Transaction<'_>, task: &Task) -> Result<()> {
+    if let Err(error) = transaction.commit() {
+        if let Some(session) = &task.tmux_session {
+            tmux::kill_session(session).context("failed to clean up after launch commit failed")?;
+        }
+        if let Some(path) = &task.worktree_path {
+            worktree::cleanup_worktree(&task.repo_path, path)
+                .context("failed to clean up worktree after launch commit failed")?;
+        }
+        return Err(error).context("failed to commit started task");
+    }
+    Ok(())
+}
+
+fn launch_task(
+    store: &TaskStore,
+    task: &Task,
+    skip_setup: bool,
+    scheduled_config: Option<&crate::config::EffectiveConfig>,
+) -> Result<Task> {
+    let session = tmux::session_name(&task.id);
+    anyhow::ensure!(
+        !tmux::session_exists(&session),
+        "Task already has a tmux session: {session}"
+    );
+    let harness = if let Some(config) = scheduled_config {
+        anyhow::ensure!(
+            crate::config::program_available(&config.program),
+            "Scheduled agent program '{}' was not found on PATH",
+            config.program
+        );
+        agent::harness_for(&config.agent).context("Unsupported scheduled agent")?
+    } else {
+        agent::default_harness()
+    };
+    skills::install_board_skill(harness.name())?;
     if task.is_meta && !std::path::Path::new(&task.repo_path).exists() {
         std::fs::create_dir_all(&task.repo_path)
             .with_context(|| format!("failed to create meta workspace {}", task.repo_path))?;
@@ -557,11 +631,15 @@ pub fn start_task_with_options(store: &TaskStore, task: &Task, skip_setup: bool)
     };
 
     if task.is_meta {
-        write_meta_context(&execution_path, task)?;
+        if let Err(error) = write_meta_context(&execution_path, task) {
+            if branch.is_some() {
+                let _ = worktree::cleanup_worktree(&task.repo_path, &execution_path);
+            }
+            return Err(error);
+        }
     }
 
     // If tmux session creation fails, clean up the worktree
-    let session = tmux::session_name(&task.id);
     if let Err(e) = tmux::create_session(&session, &execution_path) {
         if branch.is_some() {
             let _ = worktree::cleanup_worktree(&task.repo_path, &execution_path);
@@ -570,9 +648,11 @@ pub fn start_task_with_options(store: &TaskStore, task: &Task, skip_setup: bool)
     }
 
     // If agent spawn fails, kill the tmux session and clean up worktree
-    let harness = agent::default_harness();
     let prompt = build_prompt(task);
-    let agent_cmd = harness.spawn_command(&prompt);
+    let agent_cmd = match scheduled_config {
+        Some(config) => agent::scheduled_command(config, &prompt),
+        None => harness.spawn_command(&prompt),
+    };
     let cmd = if skip_setup {
         agent_cmd
     } else if let Some(config) = setup_config {
@@ -598,7 +678,7 @@ pub fn start_task_with_options(store: &TaskStore, task: &Task, skip_setup: bool)
 
     // Update task in DB
     let mut updated = task.clone();
-    updated.status = TaskStatus::Running;
+    updated.status = TaskStatus::Blocked;
     updated.worktree_path = if branch.is_some() {
         Some(execution_path)
     } else {
@@ -607,6 +687,7 @@ pub fn start_task_with_options(store: &TaskStore, task: &Task, skip_setup: bool)
     updated.branch_name = branch;
     updated.tmux_session = Some(session.clone());
     updated.agent_cli = Some(harness.name().to_owned());
+    updated.schedule = None;
     if let Err(e) = store.update_task(&updated) {
         // The agent is already running, so leave no live session or newly
         // created worktree behind if persistence fails. Direct workspaces are
@@ -628,6 +709,8 @@ pub fn start_task_with_options(store: &TaskStore, task: &Task, skip_setup: bool)
 /// new conversation, not a resume. Use when the agent was stuck or confused
 /// and resuming wouldn't help.
 pub fn restart_task(store: &TaskStore, task: &Task) -> Result<Task> {
+    let harness = harness_for_task(store, task);
+    skills::install_board_skill(harness.name())?;
     // Clean up old session if still around
     if let Some(ref session) = task.tmux_session {
         let _ = tmux::kill_session(session);
@@ -644,7 +727,6 @@ pub fn restart_task(store: &TaskStore, task: &Task) -> Result<Task> {
         return Err(e.context("failed to create tmux session"));
     }
 
-    let harness = harness_for_task(store, task);
     let prompt = build_prompt(task);
     let cmd = harness.spawn_command(&prompt);
     if let Err(e) = tmux::send_command(&session, &cmd) {
@@ -660,7 +742,8 @@ pub fn restart_task(store: &TaskStore, task: &Task) -> Result<Task> {
     }
 
     let mut updated = task.clone();
-    updated.status = TaskStatus::Running;
+    // Launching the CLI is not evidence that it has started processing work.
+    updated.status = task.status.clone();
     updated.worktree_path = uses_worktree.then_some(wt_path);
     updated.tmux_session = Some(session);
     updated.agent_cli = Some(harness.name().to_owned());
@@ -676,9 +759,10 @@ pub fn restart_task(store: &TaskStore, task: &Task) -> Result<Task> {
 /// tmux session is dead. Harnesses that support persisted conversations can
 /// resume them; others start again with the original prompt.
 ///
-/// The caller controls the task's status via `desired_status` — Blocked
-/// tasks stay Blocked (user decides next steps), Done tasks stay Done.
-pub fn resume_task(store: &TaskStore, task: &Task, desired_status: TaskStatus) -> Result<Task> {
+/// Reopening preserves the lane; activity detection alone marks work Running.
+pub fn resume_task(store: &TaskStore, task: &Task) -> Result<Task> {
+    let harness = harness_for_task(store, task);
+    skills::install_board_skill(harness.name())?;
     // Clean up old session if still around
     if let Some(ref session) = task.tmux_session {
         let _ = tmux::kill_session(session);
@@ -694,7 +778,6 @@ pub fn resume_task(store: &TaskStore, task: &Task, desired_status: TaskStatus) -
         return Err(e.context("failed to create tmux session"));
     }
 
-    let harness = harness_for_task(store, task);
     let prompt = build_prompt(task);
     let cmd = harness.resume_command(&prompt);
     if let Err(e) = tmux::send_command(&session, &cmd) {
@@ -709,7 +792,7 @@ pub fn resume_task(store: &TaskStore, task: &Task, desired_status: TaskStatus) -
     }
 
     let mut updated = task.clone();
-    updated.status = desired_status;
+    updated.status = task.status.clone();
     updated.worktree_path = uses_worktree.then_some(wt_path);
     updated.tmux_session = Some(session);
     updated.agent_cli = Some(harness.name().to_owned());
@@ -720,21 +803,25 @@ pub fn resume_task(store: &TaskStore, task: &Task, desired_status: TaskStatus) -
 
 /// Kill a running task: terminate the tmux session and mark as Blocked.
 pub fn kill_task(store: &TaskStore, task: &Task) -> Result<Task> {
-    let harness = harness_for_task(store, task);
+    let transaction = store.launch_transaction()?;
+    let task = store.get_task(&task.id)?;
+    let harness = harness_for_task(store, &task);
     if let Some(ref session) = task.tmux_session {
         tmux::kill_session(session)?;
     }
-    let mut updated = task.clone();
+    let mut updated = task;
     updated.status = TaskStatus::Blocked;
     updated.tmux_session = None;
     updated.agent_cli = Some(harness.name().to_owned());
+    updated.schedule = None;
     store.update_task(&updated)?;
+    transaction.commit()?;
     Ok(updated)
 }
 
 /// Send a message/command to a running or blocked agent.
 ///
-/// If the task is Blocked, it is moved back to Running (the agent got new work).
+/// Sending input preserves the lane until activity detection observes work.
 /// Returns the updated task.
 pub fn send_message(store: &TaskStore, task: &Task, message: &str) -> Result<Task> {
     let session = task
@@ -774,9 +861,6 @@ pub fn send_message(store: &TaskStore, task: &Task, message: &str) -> Result<Tas
 
     let mut updated = task.clone();
     updated.agent_cli = Some(harness.name().to_owned());
-    if task.status == TaskStatus::Blocked {
-        updated.status = TaskStatus::Running;
-    }
     if updated.status != task.status || updated.agent_cli != task.agent_cli {
         store.update_task(&updated)?;
     }
@@ -787,6 +871,7 @@ pub fn send_message(store: &TaskStore, task: &Task, message: &str) -> Result<Tas
 /// Information about a task deletion, used to drive the TUI flow.
 pub struct DeleteInfo {
     pub has_unmerged_work: bool,
+    pub has_uncommitted_work: bool,
 }
 
 /// Check a task before deletion — returns info about unmerged work.
@@ -798,51 +883,71 @@ pub fn pre_delete_check(task: &Task) -> DeleteInfo {
         .unwrap_or(false);
     DeleteInfo {
         has_unmerged_work: has_unmerged,
+        has_uncommitted_work: task
+            .worktree_path
+            .as_ref()
+            .is_some_and(|path| worktree::has_uncommitted_work(path)),
     }
 }
 
-/// Delete a task: kill session, delete branch, clean up worktree, log deletion, remove from store.
-pub fn delete_task(store: &TaskStore, task: &Task) -> Result<()> {
+/// Remove a task from the board and record its deletion before slow cleanup.
+pub fn record_task_deletion(store: &TaskStore, task: &Task, had_unmerged: bool) -> Result<()> {
+    store.remove_task_with_audit(task, had_unmerged)
+}
+
+/// Clean up resources owned by an already-deleted task. Each step tolerates
+/// resources that a previous attempt already removed.
+pub fn cleanup_deleted_task(task: &PendingDeletion) -> Result<()> {
     // Kill tmux session if running
     if let Some(ref session) = task.tmux_session {
-        let _ = tmux::kill_session(session);
+        // Keep the worktree intact if the agent might still be writing to it.
+        tmux::kill_session(session).context("failed to remove tmux session")?;
     }
 
-    // Check for unmerged work (for logging)
-    let had_unmerged = task
-        .branch_name
-        .as_ref()
-        .map(|b| worktree::has_unmerged_work(&task.repo_path, b))
-        .unwrap_or(false);
-
+    let mut errors = Vec::new();
     // Clean up worktree first (must happen before branch delete since the worktree checks out the branch)
     if let Some(ref wt) = task.worktree_path {
         // Direct meta workspaces have no worktree_path and are intentionally
         // preserved. Git-backed meta tasks do have one and must be detached.
-        let _ = worktree::cleanup_worktree(&task.repo_path, wt);
+        if let Err(err) = worktree::cleanup_worktree(&task.repo_path, wt) {
+            errors.push(format!("failed to remove worktree: {err:#}"));
+        }
     }
 
-    // Delete the branch
+    // Git refuses to delete a checked-out branch, so it is safe to attempt
+    // this even if worktree removal failed.
     if let Some(ref branch) = task.branch_name {
-        let _ = worktree::delete_branch(&task.repo_path, branch);
+        if let Err(err) = worktree::delete_branch(&task.repo_path, branch) {
+            errors.push(format!("failed to remove branch: {err:#}"));
+        }
     }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!(errors.join("; "))
+    }
+}
 
-    // Log the deletion
-    let _ = store.log_deletion(task, had_unmerged);
-
-    // Remove from task store
-    store.delete_task(&task.id)?;
-    Ok(())
+/// Update a task's human-controlled status while preserving its session and
+/// worktree for inspection.
+pub fn set_task_status(store: &TaskStore, task: &Task, status: TaskStatus) -> Result<Task> {
+    let transaction = store.launch_transaction()?;
+    // A scheduled launch may have recorded resources since the caller read the task.
+    let mut updated = store.get_task(&task.id)?;
+    let harness = harness_for_task(store, &updated);
+    updated.status = status;
+    updated.agent_cli = Some(harness.name().to_owned());
+    if updated.status != TaskStatus::Backlog {
+        updated.schedule = None;
+    }
+    store.update_task(&updated)?;
+    transaction.commit()?;
+    Ok(updated)
 }
 
 /// Mark a task as done: update status, keep session and worktree alive for inspection.
 pub fn done_task(store: &TaskStore, task: &Task) -> Result<Task> {
-    let harness = harness_for_task(store, task);
-    let mut updated = task.clone();
-    updated.status = TaskStatus::Done;
-    updated.agent_cli = Some(harness.name().to_owned());
-    store.update_task(&updated)?;
-    Ok(updated)
+    set_task_status(store, task, TaskStatus::Done)
 }
 
 // ---------------------------------------------------------------------------
@@ -864,6 +969,74 @@ fn truncate(s: &str, max_len: usize) -> String {
 mod tests {
     use super::*;
     use crate::store::TaskStatus;
+    use std::process::Command;
+
+    #[test]
+    fn cleanup_attempts_branch_after_worktree_error() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let unrelated = root.path().join("not-a-worktree");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&unrelated).unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q", "-b", "main"]).status.success());
+        assert!(git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "initial"
+        ])
+        .status
+        .success());
+        assert!(git(&["branch", "feature"]).status.success());
+        let pending = PendingDeletion {
+            id: "12345678".into(),
+            repo_path: repo.to_string_lossy().into_owned(),
+            worktree_path: Some(unrelated.to_string_lossy().into_owned()),
+            branch_name: Some("feature".into()),
+            tmux_session: None,
+            last_error: None,
+        };
+
+        let error = cleanup_deleted_task(&pending).unwrap_err();
+
+        assert!(error.to_string().contains("failed to remove worktree"));
+        assert!(unrelated.exists());
+        assert!(
+            !git(&["show-ref", "--verify", "--quiet", "refs/heads/feature"])
+                .status
+                .success()
+        );
+    }
+
+    #[test]
+    fn activity_requires_work_and_a_live_agent() {
+        let harness = agent::harness_for("codex").unwrap();
+        let working = "• Working (2s • esc to interrupt)\n›";
+        assert!(agent_is_working(harness.as_ref(), working, true));
+        assert!(!agent_is_working(harness.as_ref(), working, false));
+        assert!(!agent_is_working(
+            harness.as_ref(),
+            "› Inspect this task",
+            true
+        ));
+        // A previous command's exit marker must not hide current work.
+        assert!(agent_is_working(
+            harness.as_ref(),
+            &format!("{}0\n{}", agent::EXIT_MARKER, working),
+            true
+        ));
+    }
 
     fn test_task(title: &str, description: &str) -> Task {
         Task {
@@ -879,6 +1052,7 @@ mod tests {
             agent_cli: None,
             created_at: String::new(),
             updated_at: String::new(),
+            schedule: None,
         }
     }
 
@@ -886,6 +1060,28 @@ mod tests {
     fn build_prompt_title_only_when_description_empty() {
         let task = test_task("Fix login bug", "");
         assert_eq!(build_prompt(&task), "Fix login bug");
+    }
+
+    #[test]
+    fn done_preserves_resources_recorded_after_the_task_was_read() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let backlog = store.create_task("Scheduled task", "", "/tmp").unwrap();
+        let mut launched = backlog.clone();
+        launched.status = TaskStatus::Blocked;
+        launched.branch_name = Some("task/scheduled".into());
+        launched.worktree_path = Some("/tmp/scheduled-worktree".into());
+        launched.tmux_session = Some(format!("ab-test-{}", uuid::Uuid::new_v4()));
+        launched.agent_cli = Some("codex".into());
+        store.update_task(&launched).unwrap();
+
+        done_task(&store, &backlog).unwrap();
+
+        let saved = store.get_task(&backlog.id).unwrap();
+        assert_eq!(saved.status, TaskStatus::Done);
+        assert_eq!(saved.branch_name, launched.branch_name);
+        assert_eq!(saved.worktree_path, launched.worktree_path);
+        assert_eq!(saved.tmux_session, launched.tmux_session);
+        assert_eq!(saved.agent_cli, launched.agent_cli);
     }
 
     #[test]
@@ -917,7 +1113,8 @@ mod tests {
         assert!(context.contains("ab show <id>"));
         assert!(context.contains("tmux capture-pane"));
         assert!(context.contains("not the Agentboard source repository"));
-        assert!(context.contains("[--dir <path>] [--meta]"));
+        assert!(context.contains("[--dir <path>] [--meta] [--at \"time\"]"));
+        assert!(context.contains("ab schedule <id> --clear"));
         assert!(context.contains("Do not run `ab board`"));
         assert!(!context.contains("* `ab board`"));
         assert!(context.contains("Inspect the backlog"));

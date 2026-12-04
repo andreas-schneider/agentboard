@@ -2,7 +2,9 @@ use std::fmt;
 use std::str::FromStr;
 
 use anyhow::{anyhow, Context, Result};
-use rusqlite::params;
+use rusqlite::{params, Transaction, TransactionBehavior};
+
+use crate::schedule::Schedule;
 
 // ---------------------------------------------------------------------------
 // TaskStatus
@@ -13,6 +15,7 @@ pub enum TaskStatus {
     Backlog,
     Running,
     Blocked,
+    Review,
     Done,
     /// A parked lane for unfinished work that is neither blocked nor done —
     /// e.g. a sketch of an idea worth revisiting later. Hidden on the board
@@ -24,7 +27,18 @@ impl TaskStatus {
     /// Returns the ordered list of kanban column names.
     #[allow(dead_code)]
     pub fn all_columns() -> &'static [&'static str] {
-        &["Backlog", "Running", "Blocked", "Done", "Keep"]
+        &["Backlog", "Running", "Blocked", "Review", "Done", "Keep"]
+    }
+
+    pub fn all() -> &'static [TaskStatus] {
+        &[
+            TaskStatus::Backlog,
+            TaskStatus::Running,
+            TaskStatus::Blocked,
+            TaskStatus::Review,
+            TaskStatus::Done,
+            TaskStatus::Keep,
+        ]
     }
 }
 
@@ -34,6 +48,7 @@ impl fmt::Display for TaskStatus {
             TaskStatus::Backlog => "Backlog",
             TaskStatus::Running => "Running",
             TaskStatus::Blocked => "Blocked",
+            TaskStatus::Review => "Review",
             TaskStatus::Done => "Done",
             TaskStatus::Keep => "Keep",
         };
@@ -49,6 +64,7 @@ impl FromStr for TaskStatus {
             "Backlog" => Ok(TaskStatus::Backlog),
             "Running" => Ok(TaskStatus::Running),
             "Blocked" => Ok(TaskStatus::Blocked),
+            "Review" => Ok(TaskStatus::Review),
             // Migrate old statuses to Blocked
             "Finished" | "Failed" => Ok(TaskStatus::Blocked),
             "Done" => Ok(TaskStatus::Done),
@@ -79,6 +95,7 @@ pub struct Task {
     pub agent_cli: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub schedule: Option<Schedule>,
 }
 
 // ---------------------------------------------------------------------------
@@ -87,6 +104,74 @@ pub struct Task {
 
 pub struct TaskStore {
     conn: rusqlite::Connection,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskDependency {
+    pub dependent_id: String,
+    pub prerequisite_id: String,
+}
+
+const DEPENDENCIES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS task_dependencies (
+        dependent_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        prerequisite_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        PRIMARY KEY (dependent_id, prerequisite_id),
+        CHECK (dependent_id != prerequisite_id)
+    );
+    CREATE INDEX IF NOT EXISTS task_dependencies_by_prerequisite
+        ON task_dependencies(prerequisite_id);
+";
+
+/// Resources retained until deletion cleanup has been verified.
+#[derive(Clone, Debug)]
+pub struct PendingDeletion {
+    pub id: String,
+    pub repo_path: String,
+    pub worktree_path: Option<String>,
+    pub branch_name: Option<String>,
+    pub tmux_session: Option<String>,
+    pub last_error: Option<String>,
+}
+
+const PENDING_DELETIONS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS pending_deletions (
+    id TEXT PRIMARY KEY,
+    repo_path TEXT NOT NULL,
+    worktree_path TEXT,
+    branch_name TEXT,
+    tmux_session TEXT,
+    last_error TEXT
+);";
+
+const SCHEDULE_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS task_schedules (
+        task_id TEXT PRIMARY KEY,
+        start_at INTEGER NOT NULL,
+        launch_config TEXT NOT NULL,
+        error TEXT
+    );
+    CREATE INDEX IF NOT EXISTS task_schedules_due ON task_schedules(start_at) WHERE error IS NULL;
+    CREATE TRIGGER IF NOT EXISTS clear_schedule_on_status_change
+    AFTER UPDATE OF status ON tasks WHEN NEW.status != 'Backlog'
+    BEGIN DELETE FROM task_schedules WHERE task_id = NEW.id; END;
+    CREATE TRIGGER IF NOT EXISTS clear_schedule_on_delete
+    AFTER DELETE ON tasks
+    BEGIN DELETE FROM task_schedules WHERE task_id = OLD.id; END;
+";
+
+fn read_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Schedule>> {
+    let Some(at) = row.get(12)? else {
+        return Ok(None);
+    };
+    let config: String = row.get(13)?;
+    let config = toml::from_str(&config).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(13, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    Ok(Some(Schedule {
+        at,
+        config,
+        error: row.get(14)?,
+    }))
 }
 
 /// Add task-owned agent identity to databases created by older Agentboard
@@ -137,7 +222,8 @@ impl TaskStore {
 
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA busy_timeout=5000;",
+             PRAGMA busy_timeout=5000;
+             PRAGMA foreign_keys=ON;",
         )
         .context("failed to set database pragmas")?;
 
@@ -173,6 +259,12 @@ impl TaskStore {
             );",
         )
         .context("failed to create deleted_tasks table")?;
+
+        conn.execute_batch(PENDING_DELETIONS_SCHEMA)
+            .context("failed to create pending_deletions table")?;
+
+        conn.execute_batch(SCHEDULE_SCHEMA)?;
+        conn.execute_batch(DEPENDENCIES_SCHEMA)?;
 
         Ok(Self { conn })
     }
@@ -185,7 +277,8 @@ impl TaskStore {
 
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA busy_timeout=5000;",
+             PRAGMA busy_timeout=5000;
+             PRAGMA foreign_keys=ON;",
         )
         .context("failed to set database pragmas")?;
 
@@ -222,15 +315,23 @@ impl TaskStore {
         )
         .context("failed to create deleted_tasks table")?;
 
+        conn.execute_batch(PENDING_DELETIONS_SCHEMA)
+            .context("failed to create pending_deletions table")?;
+
+        conn.execute_batch(SCHEDULE_SCHEMA)?;
+        conn.execute_batch(DEPENDENCIES_SCHEMA)?;
+
         Ok(Self { conn })
     }
 
     /// Create a new task with `Backlog` status and a freshly generated UUID.
+    #[cfg(test)]
     pub fn create_task(&self, title: &str, description: &str, repo_path: &str) -> Result<Task> {
         self.create_task_with_meta(title, description, repo_path, false)
     }
 
     /// Create a task, optionally with Agentboard board/task-management context.
+    #[cfg(test)]
     pub fn create_task_with_meta(
         &self,
         title: &str,
@@ -238,13 +339,30 @@ impl TaskStore {
         repo_path: &str,
         is_meta: bool,
     ) -> Result<Task> {
+        self.create_scheduled_task(title, description, repo_path, is_meta, None)
+    }
+
+    pub fn create_scheduled_task(
+        &self,
+        title: &str,
+        description: &str,
+        repo_path: &str,
+        is_meta: bool,
+        schedule: Option<Schedule>,
+    ) -> Result<Task> {
+        let transaction = schedule
+            .as_ref()
+            .map(|_| self.launch_transaction())
+            .transpose()?;
         let now = chrono::Utc::now().to_rfc3339();
         let task = Task {
             id: uuid::Uuid::new_v4().to_string(),
             title: title.to_string(),
             description: description.to_string(),
             status: TaskStatus::Backlog,
-            repo_path: repo_path.to_string(),
+            repo_path: std::path::absolute(repo_path)?
+                .to_string_lossy()
+                .into_owned(),
             is_meta,
             worktree_path: None,
             branch_name: None,
@@ -252,6 +370,7 @@ impl TaskStore {
             agent_cli: None,
             created_at: now.clone(),
             updated_at: now,
+            schedule,
         };
 
         self.conn
@@ -277,7 +396,141 @@ impl TaskStore {
             )
             .context("failed to insert task")?;
 
+        if let Some(transaction) = transaction {
+            self.write_schedule(&task.id, task.schedule.as_ref())?;
+            transaction.commit()?;
+        }
         Ok(task)
+    }
+
+    pub fn launch_transaction(&self) -> Result<Transaction<'_>> {
+        Ok(Transaction::new_unchecked(
+            &self.conn,
+            TransactionBehavior::Immediate,
+        )?)
+    }
+
+    /// Add an edge from a task to work that must be completed first.
+    pub fn add_dependency(&self, dependent: &str, prerequisite: &str) -> Result<()> {
+        let tx = self.launch_transaction()?;
+        let dependent = self.get_task(dependent)?.id;
+        let prerequisite = self.get_task(prerequisite)?.id;
+        anyhow::ensure!(dependent != prerequisite, "A task cannot depend on itself");
+
+        let creates_cycle: bool = self.conn.query_row(
+            "WITH RECURSIVE ancestors(id) AS (
+                SELECT prerequisite_id FROM task_dependencies WHERE dependent_id = ?1
+                UNION
+                SELECT d.prerequisite_id FROM task_dependencies d
+                JOIN ancestors a ON d.dependent_id = a.id
+             ) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = ?2)",
+            params![prerequisite, dependent],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(!creates_cycle, "Dependency would create a cycle");
+
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO task_dependencies (dependent_id, prerequisite_id) VALUES (?1, ?2)",
+            params![dependent, prerequisite],
+        )?;
+        anyhow::ensure!(inserted == 1, "Dependency already exists");
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_dependency(&self, dependent: &str, prerequisite: &str) -> Result<()> {
+        let dependent = self.get_task(dependent)?.id;
+        let prerequisite = self.get_task(prerequisite)?.id;
+        let removed = self.conn.execute(
+            "DELETE FROM task_dependencies WHERE dependent_id = ?1 AND prerequisite_id = ?2",
+            params![dependent, prerequisite],
+        )?;
+        anyhow::ensure!(removed == 1, "Dependency does not exist");
+        Ok(())
+    }
+
+    pub fn list_dependencies(&self) -> Result<Vec<TaskDependency>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT dependent_id, prerequisite_id FROM task_dependencies
+             ORDER BY dependent_id, prerequisite_id",
+        )?;
+        let dependencies = stmt
+            .query_map([], |row| {
+                Ok(TaskDependency {
+                    dependent_id: row.get(0)?,
+                    prerequisite_id: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(dependencies)
+    }
+
+    pub fn set_schedule(&self, id: &str, schedule: Option<&Schedule>) -> Result<()> {
+        let transaction = self.launch_transaction()?;
+        let task = self.get_task(id)?;
+        anyhow::ensure!(
+            task.status == TaskStatus::Backlog,
+            "Only backlog tasks can be scheduled"
+        );
+        if schedule.is_some() && std::path::Path::new(&task.repo_path).is_relative() {
+            self.update_task_details(id, &task.title, &task.description, &task.repo_path)?;
+        }
+        self.write_schedule(id, schedule)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn write_schedule(&self, id: &str, schedule: Option<&Schedule>) -> Result<()> {
+        if let Some(schedule) = schedule {
+            let changed = self.conn.execute(
+                "INSERT INTO task_schedules (task_id, start_at, launch_config)
+                 SELECT id, ?2, ?3 FROM tasks WHERE id = ?1 AND status = 'Backlog'
+                 ON CONFLICT(task_id) DO UPDATE SET start_at = excluded.start_at,
+                     launch_config = excluded.launch_config, error = NULL",
+                params![id, schedule.at, toml::to_string(&schedule.config)?],
+            )?;
+            anyhow::ensure!(changed == 1, "Only backlog tasks can be scheduled");
+        } else {
+            self.conn
+                .execute("DELETE FROM task_schedules WHERE task_id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
+    pub fn due_schedules(&self, now: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id FROM task_schedules WHERE start_at <= ?1 AND error IS NULL
+             ORDER BY start_at, task_id",
+        )?;
+        let ids = stmt
+            .query_map([now], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    pub fn schedule_is_due(&self, id: &str, now: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_schedules
+             WHERE task_id = ?1 AND start_at <= ?2 AND error IS NULL)",
+            params![id, now],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn has_pending_schedules(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_schedules WHERE error IS NULL)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn fail_schedule(&self, id: &str, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE task_schedules SET error = ?2 WHERE task_id = ?1",
+            params![id, error],
+        )?;
+        Ok(())
     }
 
     /// Return every task, ordered by `created_at`.
@@ -287,8 +540,8 @@ impl TaskStore {
             .prepare(
                 "SELECT id, title, description, status, repo_path,
                         worktree_path, branch_name, tmux_session, agent_cli,
-                        created_at, updated_at, is_meta
-                 FROM tasks
+                        created_at, updated_at, is_meta, start_at, launch_config, error
+                 FROM tasks LEFT JOIN task_schedules ON task_id = id
                  ORDER BY created_at",
             )
             .context("failed to prepare list query")?;
@@ -309,6 +562,7 @@ impl TaskStore {
                     created_at: row.get(9)?,
                     updated_at: row.get(10)?,
                     is_meta: row.get::<_, i32>(11)? != 0,
+                    schedule: read_schedule(row)?,
                 })
             })
             .context("failed to execute list query")?
@@ -335,8 +589,8 @@ impl TaskStore {
             .prepare(
                 "SELECT id, title, description, status, repo_path,
                         worktree_path, branch_name, tmux_session, agent_cli,
-                        created_at, updated_at, is_meta
-                 FROM tasks
+                        created_at, updated_at, is_meta, start_at, launch_config, error
+                 FROM tasks LEFT JOIN task_schedules ON task_id = id
                 WHERE id LIKE ?1 ESCAPE '\\'",
             )
             .context("failed to prepare get query")?;
@@ -357,6 +611,7 @@ impl TaskStore {
                     created_at: row.get(9)?,
                     updated_at: row.get(10)?,
                     is_meta: row.get::<_, i32>(11)? != 0,
+                    schedule: read_schedule(row)?,
                 })
             })
             .context("failed to execute get query")?
@@ -441,7 +696,7 @@ impl TaskStore {
     }
 
     /// Update the user-editable fields of a task: title, description, repo_path.
-    /// Only allowed for Backlog tasks (enforced by callers).
+    /// Only allowed while the task is in Backlog.
     pub fn update_task_details(
         &self,
         id: &str,
@@ -449,6 +704,7 @@ impl TaskStore {
         description: &str,
         repo_path: &str,
     ) -> Result<()> {
+        let repo_path = std::path::absolute(repo_path)?;
         let now = chrono::Utc::now().to_rfc3339();
         let rows = self
             .conn
@@ -458,34 +714,132 @@ impl TaskStore {
                      description = ?2,
                      repo_path   = ?3,
                      updated_at  = ?4
-                 WHERE id = ?5",
-                params![title, description, repo_path, now, id],
+                 WHERE id = ?5 AND status = 'Backlog'",
+                params![title, description, repo_path.to_string_lossy(), now, id],
             )
             .context("failed to update task details")?;
 
         if rows == 0 {
-            return Err(anyhow!("no task found with id '{}'", id));
+            return Err(anyhow!(
+                "Only backlog tasks can edit details or working directory"
+            ));
         }
         Ok(())
     }
 
-    /// Log a task deletion for audit purposes.
-    pub fn log_deletion(&self, task: &Task, had_unmerged_work: bool) -> Result<()> {
+    /// Save the form as one update relative to task launch. An absent schedule
+    /// change preserves the original launch profile and any launch error.
+    pub fn update_backlog_task(
+        &self,
+        id: &str,
+        title: &str,
+        description: &str,
+        repo_path: &str,
+        is_meta: bool,
+        schedule_change: Option<Option<&Schedule>>,
+    ) -> Result<()> {
+        let transaction = self.launch_transaction()?;
+        self.update_task_details(id, title, description, repo_path)?;
+        self.conn.execute(
+            "UPDATE tasks SET is_meta = ?1 WHERE id = ?2",
+            params![is_meta, id],
+        )?;
+        if let Some(schedule) = schedule_change {
+            self.write_schedule(id, schedule)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn update_task_title(&self, id: &str, title: &str) -> Result<()> {
         let now = chrono::Utc::now().to_rfc3339();
+        let changed = self.conn.execute(
+            "UPDATE tasks SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![title, now, id],
+        )?;
+        anyhow::ensure!(changed == 1, "No task found with id '{id}'");
+        Ok(())
+    }
+
+    /// Record a deletion and remove the task in one transaction. Resource
+    /// cleanup can then run independently without leaving a visible task.
+    pub fn remove_task_with_audit(&self, task: &Task, had_unmerged_work: bool) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let now = chrono::Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT OR REPLACE INTO deleted_tasks (id, title, branch_name, repo_path, deleted_at, had_unmerged_work)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                task.id,
+                task.title,
+                task.branch_name,
+                task.repo_path,
+                now,
+                had_unmerged_work as i32,
+            ],
+        )
+        .context("failed to log task deletion")?;
+        tx.execute(
+            "INSERT INTO pending_deletions (id, repo_path, worktree_path, branch_name, tmux_session)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                task.id,
+                task.repo_path,
+                task.worktree_path,
+                task.branch_name,
+                task.tmux_session,
+            ],
+        )
+        .context("failed to queue task cleanup")?;
+        // A scheduled launch might have attached a session since the UI checked the task.
+        let rows = tx
+            .execute(
+                "DELETE FROM tasks WHERE id = ?1 AND updated_at = ?2",
+                params![task.id, task.updated_at],
+            )
+            .context("failed to delete task")?;
+        if rows == 0 {
+            return Err(anyhow!(
+                "Task changed during deletion. Refresh and try again."
+            ));
+        }
+        tx.commit().context("failed to commit task deletion")?;
+        Ok(())
+    }
+
+    pub fn pending_deletions(&self) -> Result<Vec<PendingDeletion>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, repo_path, worktree_path, branch_name, tmux_session, last_error
+             FROM pending_deletions ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PendingDeletion {
+                id: row.get(0)?,
+                repo_path: row.get(1)?,
+                worktree_path: row.get(2)?,
+                branch_name: row.get(3)?,
+                tmux_session: row.get(4)?,
+                last_error: row.get(5)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("failed to load pending deletions")
+    }
+
+    pub fn finish_pending_deletion(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM pending_deletions WHERE id = ?1", params![id])
+            .context("failed to finish task cleanup")?;
+        Ok(())
+    }
+
+    pub fn fail_pending_deletion(&self, id: &str, error: &str) -> Result<()> {
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO deleted_tasks (id, title, branch_name, repo_path, deleted_at, had_unmerged_work)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    task.id,
-                    task.title,
-                    task.branch_name,
-                    task.repo_path,
-                    now,
-                    had_unmerged_work as i32,
-                ],
+                "UPDATE pending_deletions SET last_error = ?2 WHERE id = ?1",
+                params![id, error],
             )
-            .context("failed to log task deletion")?;
+            .context("failed to record task cleanup error")?;
         Ok(())
     }
 
@@ -510,19 +864,6 @@ impl TaskStore {
             .context("failed to claim task for restore")?;
         Ok(rows > 0)
     }
-
-    /// Delete a task by id.
-    pub fn delete_task(&self, id: &str) -> Result<()> {
-        let rows = self
-            .conn
-            .execute("DELETE FROM tasks WHERE id = ?1", params![id])
-            .context("failed to delete task")?;
-
-        if rows == 0 {
-            return Err(anyhow!("no task found with id '{}'", id));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -532,6 +873,28 @@ mod tests {
     /// Helper: create an in-memory store for testing.
     fn test_store() -> TaskStore {
         TaskStore::open_in_memory().expect("failed to open in-memory store")
+    }
+
+    #[test]
+    fn dependencies_reject_cycles_and_clean_up_on_task_deletion() {
+        let store = test_store();
+        let a = store.create_task("A", "", "/tmp").unwrap();
+        let b = store.create_task("B", "", "/tmp").unwrap();
+        let c = store.create_task("C", "", "/tmp").unwrap();
+        store.add_dependency(&b.id[..8], &a.id[..8]).unwrap();
+        store.add_dependency(&c.id, &b.id).unwrap();
+        assert!(store
+            .add_dependency(&a.id, &c.id)
+            .unwrap_err()
+            .to_string()
+            .contains("cycle"));
+        assert!(store.add_dependency(&a.id, &a.id).is_err());
+        assert!(store.add_dependency(&b.id, &a.id).is_err());
+        assert_eq!(store.list_dependencies().unwrap().len(), 2);
+        store.remove_dependency(&c.id, &b.id).unwrap();
+        assert_eq!(store.list_dependencies().unwrap().len(), 1);
+        store.remove_task_with_audit(&a, false).unwrap();
+        assert!(store.list_dependencies().unwrap().is_empty());
     }
 
     #[test]
@@ -788,27 +1151,37 @@ mod tests {
     }
 
     #[test]
-    fn delete_task() {
+    fn remove_task_with_audit_is_atomic() {
         let store = test_store();
         let task = store.create_task("Delete me", "", "/tmp/repo").unwrap();
 
-        store.delete_task(&task.id).unwrap();
+        store.remove_task_with_audit(&task, true).unwrap();
+        assert!(store.get_task(&task.id).is_err());
+        let pending = store.pending_deletions().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, task.id);
+        assert_eq!(pending[0].repo_path, task.repo_path);
+        let had_unmerged: i32 = store
+            .conn
+            .query_row(
+                "SELECT had_unmerged_work FROM deleted_tasks WHERE id = ?1",
+                params![task.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(had_unmerged, 1);
 
-        let result = store.get_task(&task.id);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn delete_task_nonexistent() {
-        let store = test_store();
-        let result = store.delete_task("does-not-exist");
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("no task found"),
-            "expected 'no task found' error, got: {}",
-            err_msg
-        );
+        assert!(store.remove_task_with_audit(&task, false).is_err());
+        let still_unmerged: i32 = store
+            .conn
+            .query_row(
+                "SELECT had_unmerged_work FROM deleted_tasks WHERE id = ?1",
+                params![task.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_unmerged, 1);
+        assert_eq!(store.pending_deletions().unwrap().len(), 1);
     }
 
     #[test]
@@ -854,17 +1227,5 @@ mod tests {
         // Task is Backlog, not Running — claim should fail
         let claimed = store.claim_for_restore(&task.id, &task.updated_at).unwrap();
         assert!(!claimed, "claim should fail for non-Running task");
-    }
-
-    #[test]
-    fn log_deletion() {
-        let store = test_store();
-        let task = store
-            .create_task("Log deletion", "desc", "/tmp/repo")
-            .unwrap();
-
-        // Should not crash
-        store.log_deletion(&task, false).unwrap();
-        store.log_deletion(&task, true).unwrap(); // second call exercises OR REPLACE
     }
 }

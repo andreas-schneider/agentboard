@@ -1,21 +1,20 @@
 //! Keyboard input handling for each input mode.
 
-use std::io::{self, Stdout};
+use std::io::Stdout;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use crossterm::execute;
-use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 use crate::orchestrator;
 use crate::prompts::QUICK_PROMPTS;
+use crate::schedule;
 use crate::store::TaskStatus;
 use crate::tmux;
 
 use super::app::{App, InputField, InputMode, Notification, PendingAction};
-use super::restore_terminal;
+use super::{reenter_terminal, restore_terminal};
 
 // ---------------------------------------------------------------------------
 // Normal mode
@@ -71,14 +70,15 @@ pub fn handle_normal_key(
             app.keep_task()?;
         }
 
-        // Show or hide the "Keep" lane.
-        KeyCode::Char('v') => {
-            app.toggle_keep_lane();
-            app.notify(Notification::info(if app.show_keep {
-                "Keep lane shown"
-            } else {
-                "Keep lane hidden"
-            }));
+        // Configure which lanes are visible and their order.
+        KeyCode::Char('v') | KeyCode::Char('L') => {
+            app.open_lane_config();
+        }
+
+        // Reveal every lane hidden by configuration for this session.
+        KeyCode::Char('V') => {
+            app.show_all_lanes();
+            app.notify(Notification::info("All lanes shown for this session"));
         }
 
         // Tab cycles columns forward, Shift+Tab backward (BackTab)
@@ -117,8 +117,10 @@ pub fn handle_normal_key(
                 match task.status {
                     TaskStatus::Running
                     | TaskStatus::Blocked
+                    | TaskStatus::Review
                     | TaskStatus::Done
                     | TaskStatus::Keep => {
+                        let task_id = task.id.clone();
                         let session_alive = task
                             .tmux_session
                             .as_ref()
@@ -134,26 +136,14 @@ pub fn handle_normal_key(
                             let _ = tmux::attach_session_with_poll(&session, || {
                                 let _ = app.refresh_now();
                             });
-                            enable_raw_mode().context("failed to re-enable raw mode")?;
-                            execute!(io::stdout(), EnterAlternateScreen)
-                                .context("failed to re-enter alternate screen")?;
-                            terminal.clear().context("failed to clear terminal")?;
                             app.refresh_now()?;
+                            app.select_task_by_id(&task_id);
+                            reenter_terminal(terminal, app)?;
                         } else {
                             // No live session — resume the configured harness and attach.
-                            // Works for Running (orphaned), Blocked, and Done tasks.
+                            // Preserve the lane until activity detection observes work.
                             let task_clone = task.clone();
-                            // Starting the agent on a Done task means it's working
-                            // again, so move it into Running — it will show up in the
-                            // Running column and completion detection will move it to
-                            // Blocked when the agent finishes. Running/Blocked keep
-                            // their current status.
-                            let desired_status = match task.status {
-                                TaskStatus::Done | TaskStatus::Keep => TaskStatus::Running,
-                                ref other => other.clone(),
-                            };
-                            match orchestrator::resume_task(&app.store, &task_clone, desired_status)
-                            {
+                            match orchestrator::resume_task(&app.store, &task_clone) {
                                 Ok(updated) => {
                                     // Grace period prevents completion detection from
                                     // firing before the agent has launched.
@@ -177,12 +167,9 @@ pub fn handle_normal_key(
                                                 tmux::attach_session_with_poll(&session, || {
                                                     let _ = app.refresh_now();
                                                 });
-                                            enable_raw_mode()
-                                                .context("failed to re-enable raw mode")?;
-                                            execute!(io::stdout(), EnterAlternateScreen)
-                                                .context("failed to re-enter alternate screen")?;
-                                            terminal.clear().context("failed to clear terminal")?;
                                             app.refresh_now()?;
+                                            app.select_task_by_id(&task_id);
+                                            reenter_terminal(terminal, app)?;
                                         } else {
                                             app.notify(Notification::warn(
                                                 "Session created but not alive",
@@ -219,6 +206,23 @@ pub fn handle_normal_key(
             app.notify(Notification::info("Refreshed"));
         }
 
+        KeyCode::Char('t') => {
+            if let Some(task) = app
+                .selected_task()
+                .filter(|task| task.status == TaskStatus::Backlog)
+            {
+                let value = schedule_input(
+                    task.schedule
+                        .as_ref()
+                        .filter(|schedule| schedule.error.is_none()),
+                );
+                app.input_mode = InputMode::ScheduleTask {
+                    task_id: task.id.clone(),
+                    field: schedule_field(value),
+                };
+            }
+        }
+
         // New task (multi-field form)
         KeyCode::Char('n') => {
             let default_repo = match &app.repo_filter {
@@ -228,7 +232,8 @@ pub fn handle_normal_key(
                     .unwrap_or_default(),
             };
             let default_repo_len = default_repo.len();
-            app.input_mode = InputMode::NewTask {
+            app.input_mode = InputMode::TaskForm {
+                editing: None,
                 fields: vec![
                     InputField {
                         label: "Title",
@@ -248,6 +253,7 @@ pub fn handle_normal_key(
                         placeholder: "Detailed prompt for the agent (optional)",
                         cursor_pos: 0,
                     },
+                    schedule_field(String::new()),
                 ],
                 active_field: 0,
                 is_meta: false,
@@ -288,7 +294,7 @@ pub fn handle_normal_key(
                 if task.status == TaskStatus::Running {
                     let id = task.id.clone();
                     app.input_mode = InputMode::Confirm {
-                        prompt: format!("Kill task {}? (y/n)", &id[..8]),
+                        prompt: format!("Kill task {}?", &id[..8]),
                         action: PendingAction::KillTask(id),
                     };
                 } else {
@@ -299,7 +305,7 @@ pub fn handle_normal_key(
 
         // Mark done
         KeyCode::Char('D') => {
-            app.mark_done()?;
+            app.advance_task()?;
         }
 
         // Edit task (title for any lane; full form for Backlog)
@@ -311,10 +317,10 @@ pub fn handle_normal_key(
                 // safe to edit. Once a task has started, its working directory
                 // and initial prompt (Details) are already consumed, so we only
                 // allow renaming the task.
-                let fields = if task.status == TaskStatus::Backlog {
+                if task.status == TaskStatus::Backlog {
                     let repo_len = task.repo_path.len();
                     let desc_len = task.description.len();
-                    vec![
+                    let fields = vec![
                         InputField {
                             label: "Title",
                             value: task.title.clone(),
@@ -333,20 +339,27 @@ pub fn handle_normal_key(
                             placeholder: "Detailed prompt for the agent (optional)",
                             cursor_pos: desc_len,
                         },
-                    ]
+                        schedule_field(schedule_input(task.schedule.as_ref())),
+                    ];
+                    app.input_mode = InputMode::TaskForm {
+                        editing: Some((task.id, task.schedule)),
+                        fields,
+                        active_field: 0,
+                        is_meta: task.is_meta,
+                        previous_working_directory: None,
+                    };
                 } else {
-                    vec![InputField {
-                        label: "Title",
-                        value: task.title.clone(),
-                        placeholder: "Short task description",
-                        cursor_pos: title_len,
-                    }]
-                };
-                app.input_mode = InputMode::EditTask {
-                    task_id: task.id.clone(),
-                    fields,
-                    active_field: 0,
-                };
+                    app.input_mode = InputMode::EditTask {
+                        task_id: task.id,
+                        fields: vec![InputField {
+                            label: "Title",
+                            value: task.title,
+                            placeholder: "Short task description",
+                            cursor_pos: title_len,
+                        }],
+                        active_field: 0,
+                    };
+                }
             }
         }
 
@@ -389,17 +402,87 @@ pub fn handle_normal_key(
 }
 
 // ---------------------------------------------------------------------------
-// New task form
+// Create or edit a backlog task
 // ---------------------------------------------------------------------------
 
-pub fn handle_new_task_key(app: &mut App, key: KeyEvent) -> Result<()> {
+pub(super) fn schedule_input(schedule: Option<&schedule::Schedule>) -> String {
+    schedule
+        .and_then(|schedule| chrono::DateTime::from_timestamp(schedule.at, 0))
+        .map(|at| at.with_timezone(&chrono::Local).to_rfc3339())
+        .unwrap_or_default()
+}
+
+fn schedule_field(value: String) -> InputField {
+    InputField {
+        label: "Schedule start (optional)",
+        cursor_pos: value.len(),
+        value,
+        placeholder: schedule::PLACEHOLDER,
+    }
+}
+
+fn handle_schedule_field(field: &mut InputField, code: KeyCode) {
+    match code {
+        KeyCode::F(key @ 1..=3) => {
+            field.value = schedule::QUICK_PICKS[usize::from(key - 1)].to_owned();
+            field.cursor_pos = field.value.len();
+        }
+        KeyCode::F(4) => {
+            field.value.clear();
+            field.cursor_pos = 0;
+        }
+        _ => handle_field_key(field, code),
+    }
+}
+
+pub fn handle_schedule_paste(app: &mut App, text: &str) {
+    if let InputMode::ScheduleTask { field, .. } = &mut app.input_mode {
+        handle_field_paste(field, text);
+    }
+}
+
+pub fn handle_schedule_key(app: &mut App, code: KeyCode) -> Result<()> {
+    let InputMode::ScheduleTask { task_id, field } = &mut app.input_mode else {
+        return Ok(());
+    };
+    match code {
+        KeyCode::Esc => app.input_mode = InputMode::Normal,
+        KeyCode::Enter | KeyCode::F(4) => {
+            let result = if code == KeyCode::F(4) {
+                Ok(None)
+            } else if field.value.trim().is_empty() {
+                Err(anyhow::anyhow!("Enter a start time or press F4 to clear"))
+            } else {
+                schedule::prepare(&field.value)
+            };
+            match result.and_then(|schedule| {
+                app.store.set_schedule(task_id, schedule.as_ref())?;
+                Ok(schedule)
+            }) {
+                Ok(schedule) => {
+                    app.input_mode = InputMode::Normal;
+                    app.refresh_now()?;
+                    let message = schedule.map_or_else(
+                        || "Scheduled start cleared".into(),
+                        |schedule| format!("Starts {}", schedule::display(schedule.at)),
+                    );
+                    app.notify(Notification::info(message));
+                }
+                Err(error) => app.notify(Notification::warn(format!("{error:#}"))),
+            }
+        }
+        _ => handle_schedule_field(field, code),
+    }
+    Ok(())
+}
+
+pub fn handle_task_form_key(app: &mut App, key: KeyEvent) -> Result<()> {
     match key.code {
         KeyCode::Esc => {
-            // Closing the New Task dialog now auto-saves the task (no separate save key).
-            submit_new_task(app)?;
+            submit_task_form(app)?;
         }
         KeyCode::Tab | KeyCode::Down => {
-            if let InputMode::NewTask {
+            if let InputMode::TaskForm {
                 ref fields,
                 ref mut active_field,
                 ..
@@ -410,7 +493,7 @@ pub fn handle_new_task_key(app: &mut App, key: KeyEvent) -> Result<()> {
             }
         }
         KeyCode::BackTab | KeyCode::Up => {
-            if let InputMode::NewTask {
+            if let InputMode::TaskForm {
                 ref fields,
                 ref mut active_field,
                 ..
@@ -426,20 +509,20 @@ pub fn handle_new_task_key(app: &mut App, key: KeyEvent) -> Result<()> {
         // Ctrl+S has its own terminal control sequence, unlike Ctrl+Enter,
         // which many terminals encode as an ordinary Enter.
         KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            submit_new_task(app)?;
+            submit_task_form(app)?;
         }
-        KeyCode::Enter if new_task_toggle_is_active(app) => app.toggle_new_task_meta()?,
-        KeyCode::Char(' ') if new_task_toggle_is_active(app) => app.toggle_new_task_meta()?,
+        KeyCode::Enter if task_form_toggle_is_active(app) => app.toggle_task_form_meta()?,
+        KeyCode::Char(' ') if task_form_toggle_is_active(app) => app.toggle_task_form_meta()?,
         // Enter only submits when the dialog as a whole is active. If a single
         // non-Details field is active, move focus forward instead. Enter in
         // Details inserts a newline so multi-line input works as expected.
-        KeyCode::Enter if new_task_dialog_is_active(app) => submit_new_task(app)?,
+        KeyCode::Enter if task_form_dialog_is_active(app) => submit_task_form(app)?,
         // Some terminals or multiplexers do not pass bracketed-paste
         // sequences through. Treat a plain Enter in Details as text so a
         // multi-line paste can never create a task mid-paste. For other
         // single-line fields, treat Enter like Tab (advance focus).
         KeyCode::Enter => {
-            if let InputMode::NewTask {
+            if let InputMode::TaskForm {
                 ref mut fields,
                 ref mut active_field,
                 ..
@@ -456,7 +539,164 @@ pub fn handle_new_task_key(app: &mut App, key: KeyEvent) -> Result<()> {
             }
         }
         _ => {
-            if let InputMode::NewTask {
+            if let InputMode::TaskForm {
+                ref mut fields,
+                active_field,
+                ..
+            } = app.input_mode
+            {
+                if active_field < fields.len() {
+                    if active_field == 3 {
+                        handle_schedule_field(&mut fields[active_field], key.code);
+                    } else {
+                        handle_field_key(&mut fields[active_field], key.code);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Insert a terminal paste into the active task form field.
+///
+/// Bracketed paste delivers embedded newlines as text rather than `Enter` key
+/// events, so pasting a multi-line prompt cannot submit the form.
+pub fn handle_task_form_paste(app: &mut App, text: &str) {
+    if let InputMode::TaskForm {
+        ref mut fields,
+        active_field,
+        ..
+    } = app.input_mode
+    {
+        if active_field < fields.len() {
+            handle_field_paste(&mut fields[active_field], text);
+        }
+    }
+}
+
+fn task_form_toggle_is_active(app: &App) -> bool {
+    matches!(
+        &app.input_mode,
+        InputMode::TaskForm {
+            fields,
+            active_field,
+            ..
+        } if *active_field == fields.len()
+    )
+}
+
+/// Dialog-level focus: when the active_field is one past the toggle index.
+fn task_form_dialog_is_active(app: &App) -> bool {
+    matches!(
+        &app.input_mode,
+        InputMode::TaskForm {
+            fields,
+            active_field,
+            ..
+        } if *active_field == fields.len() + 1
+    )
+}
+
+fn submit_task_form(app: &mut App) -> Result<()> {
+    if let InputMode::TaskForm {
+        ref editing,
+        ref fields,
+        is_meta,
+        ..
+    } = app.input_mode
+    {
+        let title = fields[0].value.trim().to_string();
+        let repo = fields[1].value.trim().to_string();
+        let description = fields[2].value.trim().to_string();
+        if title.is_empty() {
+            if editing.is_none() && description.is_empty() {
+                app.input_mode = InputMode::Normal;
+            } else {
+                app.notify(Notification::warn("Title cannot be empty"));
+            }
+            return Ok(());
+        }
+        let input = fields[3].value.trim();
+        let schedule_change = if editing
+            .as_ref()
+            .is_some_and(|(_, original)| input == schedule_input(original.as_ref()))
+        {
+            None
+        } else {
+            match schedule::prepare(input) {
+                Ok(schedule) => Some(schedule),
+                Err(error) => {
+                    app.notify(Notification::warn(format!("{error:#}")));
+                    return Ok(());
+                }
+            }
+        };
+        if let Some((id, _)) = editing {
+            let id = id.clone();
+            app.edit_backlog_task(&id, &title, &description, &repo, is_meta, schedule_change)?;
+        } else {
+            app.create_new_task(
+                &title,
+                &description,
+                &repo,
+                is_meta,
+                schedule_change.flatten(),
+            )?;
+        }
+        app.input_mode = InputMode::Normal;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Title-only edit for tasks outside the backlog
+// ---------------------------------------------------------------------------
+
+pub fn handle_edit_task_key(app: &mut App, key: KeyEvent) -> Result<()> {
+    match key.code {
+        KeyCode::Esc => submit_edit_task(app)?,
+        KeyCode::Tab | KeyCode::Down => {
+            if let InputMode::EditTask {
+                ref fields,
+                ref mut active_field,
+                ..
+            } = app.input_mode
+            {
+                *active_field = (*active_field + 1) % (fields.len() + 1);
+            }
+        }
+        KeyCode::BackTab | KeyCode::Up => {
+            if let InputMode::EditTask {
+                ref fields,
+                ref mut active_field,
+                ..
+            } = app.input_mode
+            {
+                *active_field = if *active_field == 0 {
+                    fields.len()
+                } else {
+                    *active_field - 1
+                };
+            }
+        }
+        // See New Task: Ctrl+S is a terminal-portable submit key.
+        KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            submit_edit_task(app)?;
+        }
+        KeyCode::Enter if edit_task_dialog_is_active(app) => submit_edit_task(app)?,
+        KeyCode::Enter => {
+            if let InputMode::EditTask {
+                fields,
+                active_field,
+                ..
+            } = &mut app.input_mode
+            {
+                *active_field = fields.len();
+            }
+        }
+        _ => {
+            if let InputMode::EditTask {
                 ref mut fields,
                 active_field,
                 ..
@@ -471,12 +711,9 @@ pub fn handle_new_task_key(app: &mut App, key: KeyEvent) -> Result<()> {
     Ok(())
 }
 
-/// Insert a terminal paste into the active New Task form field.
-///
-/// Bracketed paste delivers embedded newlines as text rather than `Enter` key
-/// events, so pasting a multi-line prompt cannot submit the form.
-pub fn handle_new_task_paste(app: &mut App, text: &str) {
-    if let InputMode::NewTask {
+/// Insert a terminal paste into the active Edit Task form field.
+pub fn handle_edit_task_paste(app: &mut App, text: &str) {
+    if let InputMode::EditTask {
         ref mut fields,
         active_field,
         ..
@@ -488,127 +725,11 @@ pub fn handle_new_task_paste(app: &mut App, text: &str) {
     }
 }
 
-fn new_task_toggle_is_active(app: &App) -> bool {
+fn edit_task_dialog_is_active(app: &App) -> bool {
     matches!(
         &app.input_mode,
-        InputMode::NewTask {
-            fields,
-            active_field,
-            ..
-        } if *active_field == fields.len()
+        InputMode::EditTask { fields, active_field, .. } if *active_field == fields.len()
     )
-}
-
-/// Dialog-level focus: when the active_field is one past the toggle index.
-fn new_task_dialog_is_active(app: &App) -> bool {
-    matches!(
-        &app.input_mode,
-        InputMode::NewTask {
-            fields,
-            active_field,
-            ..
-        } if *active_field == fields.len() + 1
-    )
-}
-
-fn submit_new_task(app: &mut App) -> Result<()> {
-    if let InputMode::NewTask {
-        ref fields,
-        is_meta,
-        ..
-    } = app.input_mode
-    {
-        let title = fields[0].value.trim().to_string();
-        let repo = fields[1].value.trim().to_string();
-        let description = fields[2].value.trim().to_string();
-        if title.is_empty() {
-            if description.is_empty() {
-                app.input_mode = InputMode::Normal;
-            } else {
-                app.notify(Notification::warn("Title cannot be empty"));
-            }
-        } else {
-            app.input_mode = InputMode::Normal;
-            app.create_new_task(&title, &description, &repo, is_meta)?;
-        }
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Edit task form (same field navigation as new task, but saves to existing)
-// ---------------------------------------------------------------------------
-
-pub fn handle_edit_task_key(app: &mut App, key: KeyEvent) -> Result<()> {
-    match key.code {
-        KeyCode::Esc => {
-            app.input_mode = InputMode::Normal;
-        }
-        KeyCode::Tab | KeyCode::Down => {
-            if let InputMode::EditTask {
-                ref fields,
-                ref mut active_field,
-                ..
-            } = app.input_mode
-            {
-                *active_field = (*active_field + 1) % fields.len();
-            }
-        }
-        KeyCode::BackTab | KeyCode::Up => {
-            if let InputMode::EditTask {
-                ref fields,
-                ref mut active_field,
-                ..
-            } = app.input_mode
-            {
-                *active_field = if *active_field == 0 {
-                    fields.len() - 1
-                } else {
-                    *active_field - 1
-                };
-            }
-        }
-        // See New Task: Ctrl+S is a terminal-portable submit key.
-        KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            submit_edit_task(app)?;
-        }
-        KeyCode::Enter if !details_field_is_active(app) => submit_edit_task(app)?,
-        // See the corresponding New Task handler: plain Enter in Details is
-        // content, so unbracketed multi-line pastes remain inside the field.
-        KeyCode::Enter => {
-            if let InputMode::EditTask {
-                ref mut fields,
-                active_field,
-                ..
-            } = app.input_mode
-            {
-                handle_field_paste(&mut fields[active_field], "\n");
-            }
-        }
-        _ => {
-            if let InputMode::EditTask {
-                ref mut fields,
-                active_field,
-                ..
-            } = app.input_mode
-            {
-                handle_field_key(&mut fields[active_field], key.code);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Insert a terminal paste into the active Edit Task form field.
-pub fn handle_edit_task_paste(app: &mut App, text: &str) {
-    if let InputMode::EditTask {
-        ref mut fields,
-        active_field,
-        ..
-    } = app.input_mode
-    {
-        handle_field_paste(&mut fields[active_field], text);
-    }
 }
 
 fn submit_edit_task(app: &mut App) -> Result<()> {
@@ -620,22 +741,11 @@ fn submit_edit_task(app: &mut App) -> Result<()> {
     {
         let task_id = task_id.clone();
         let title = fields[0].value.trim().to_string();
-        // Started tasks show a title-only form; fall back to the task's
-        // existing working directory and details so they are preserved.
-        let existing = app.tasks.iter().find(|t| t.id == task_id);
-        let repo = match fields.get(1) {
-            Some(field) => field.value.trim().to_string(),
-            None => existing.map(|t| t.repo_path.clone()).unwrap_or_default(),
-        };
-        let description = match fields.get(2) {
-            Some(field) => field.value.trim().to_string(),
-            None => existing.map(|t| t.description.clone()).unwrap_or_default(),
-        };
         if title.is_empty() {
             app.notify(Notification::warn("Title cannot be empty"));
         } else {
             app.input_mode = InputMode::Normal;
-            app.edit_task(&task_id, &title, &description, &repo)?;
+            app.edit_task(&task_id, &title)?;
         }
     }
     Ok(())
@@ -744,18 +854,13 @@ pub fn handle_send_message_key(app: &mut App, code: KeyCode) -> Result<()> {
 // Confirm dialog
 // ---------------------------------------------------------------------------
 
-pub fn handle_confirm_key(app: &mut App, code: KeyCode) -> Result<()> {
+pub fn handle_confirm_key(app: &mut App, code: KeyCode) -> Option<PendingAction> {
     match code {
         KeyCode::Char('y') | KeyCode::Char('Y') => {
             if let InputMode::Confirm { ref action, .. } = app.input_mode {
                 let action = action.clone();
                 app.input_mode = InputMode::Normal;
-                match action {
-                    PendingAction::DeleteTask(id) => app.delete_task(&id)?,
-                    PendingAction::KillTask(id) => {
-                        app.kill_task(&id)?;
-                    }
-                }
+                return Some(action);
             }
         }
         _ => {
@@ -764,7 +869,7 @@ pub fn handle_confirm_key(app: &mut App, code: KeyCode) -> Result<()> {
             app.notify(Notification::info("Cancelled"));
         }
     }
-    Ok(())
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -785,6 +890,61 @@ pub fn handle_quick_prompt_key(app: &mut App, code: KeyCode) -> Result<()> {
         }
         _ => {
             app.input_mode = InputMode::Normal;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Lane configuration overlay
+// ---------------------------------------------------------------------------
+
+pub fn handle_lane_config_key(app: &mut App, key: KeyEvent) -> Result<()> {
+    if matches!(key.code, KeyCode::Esc) {
+        app.input_mode = InputMode::Normal;
+        return Ok(());
+    }
+    if matches!(key.code, KeyCode::Enter) {
+        let settings = match &app.input_mode {
+            InputMode::ConfigureLanes { lanes, .. } => lanes.clone(),
+            _ => return Ok(()),
+        };
+        return app.save_lane_config(&settings);
+    }
+
+    if let InputMode::ConfigureLanes { lanes, selected } = &mut app.input_mode {
+        let reorder = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Up => {
+                if *selected > 0 {
+                    if reorder {
+                        lanes.swap(*selected, *selected - 1);
+                    }
+                    *selected -= 1;
+                }
+            }
+            KeyCode::Down => {
+                if *selected + 1 < lanes.len() {
+                    if reorder {
+                        lanes.swap(*selected, *selected + 1);
+                    }
+                    *selected += 1;
+                }
+            }
+            KeyCode::Char(' ') => {
+                if lanes[*selected].visible && lanes.iter().filter(|lane| lane.visible).count() == 1
+                {
+                    app.notify(Notification::warn("At least one lane must remain visible"));
+                } else {
+                    lanes[*selected].visible = !lanes[*selected].visible;
+                }
+            }
+            KeyCode::Char('a') => {
+                for lane in lanes.iter_mut() {
+                    lane.visible = true;
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -842,16 +1002,6 @@ fn handle_field_paste(field: &mut InputField, text: &str) {
     field.cursor_pos += text.len();
 }
 
-/// The third form field is the multi-line Details editor.
-fn details_field_is_active(app: &App) -> bool {
-    match &app.input_mode {
-        InputMode::NewTask { active_field, .. } | InputMode::EditTask { active_field, .. } => {
-            *active_field == 2
-        }
-        _ => false,
-    }
-}
-
 /// Find the byte offset of the previous character boundary.
 fn prev_char_boundary(s: &str, pos: usize) -> usize {
     let mut p = pos.saturating_sub(1);
@@ -872,10 +1022,30 @@ fn next_char_boundary(s: &str, pos: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{handle_field_paste, handle_new_task_key};
-    use crate::store::TaskStore;
-    use crate::tui::app::{App, InputField, InputMode};
+    use super::{
+        handle_confirm_key, handle_edit_task_key, handle_field_paste, handle_lane_config_key,
+        handle_task_form_key,
+    };
+    use crate::store::{TaskStatus, TaskStore};
+    use crate::tui::app::{App, InputField, InputMode, PendingAction};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn confirmation_dismisses_dialog_before_deletion_runs() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let task = store.create_task("Delete", "", "/tmp/repo").unwrap();
+        let mut app = App::new(store, None).unwrap();
+        app.input_mode = InputMode::Confirm {
+            prompt: "Delete anyway?".into(),
+            action: PendingAction::DeleteTask(task.id.clone()),
+        };
+
+        let action = handle_confirm_key(&mut app, KeyCode::Char('y'));
+
+        assert!(matches!(action, Some(PendingAction::DeleteTask(id)) if id == task.id));
+        assert!(matches!(app.input_mode, InputMode::Normal));
+        assert!(app.store.get_task(&task.id).is_ok());
+    }
 
     #[test]
     fn paste_inserts_multiline_text_at_cursor_without_losing_unicode() {
@@ -899,7 +1069,8 @@ mod tests {
     fn submitting_empty_new_task_closes_form_without_creating_task() {
         let store = TaskStore::open_in_memory().unwrap();
         let mut app = App::new(store, None).unwrap();
-        app.input_mode = InputMode::NewTask {
+        app.input_mode = InputMode::TaskForm {
+            editing: None,
             fields: vec![
                 InputField {
                     label: "Title",
@@ -925,7 +1096,7 @@ mod tests {
             previous_working_directory: None,
         };
 
-        handle_new_task_key(
+        handle_task_form_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
         )
@@ -933,5 +1104,182 @@ mod tests {
 
         assert!(matches!(app.input_mode, InputMode::Normal));
         assert!(app.tasks.is_empty());
+    }
+
+    #[test]
+    fn edit_task_enter_navigates_and_esc_saves() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let schedule = crate::schedule::Schedule {
+            at: 1,
+            config: crate::config::EffectiveConfig {
+                agent: "codex".into(),
+                profile: "saved-profile".into(),
+                program: "codex".into(),
+                args: vec![],
+                resume_args: vec![],
+            },
+            error: None,
+        };
+        let task = store
+            .create_scheduled_task("Old", "Old details", "/tmp/repo", true, Some(schedule))
+            .unwrap();
+        store.fail_schedule(&task.id, "failed launch").unwrap();
+        let original = store.get_task(&task.id).unwrap().schedule;
+        let schedule_field = super::schedule_field(super::schedule_input(original.as_ref()));
+        let mut app = App::new(store, None).unwrap();
+        app.input_mode = InputMode::TaskForm {
+            editing: Some((task.id.clone(), original)),
+            is_meta: true,
+            previous_working_directory: None,
+            fields: vec![
+                InputField {
+                    label: "Title",
+                    value: "New".into(),
+                    placeholder: "",
+                    cursor_pos: 3,
+                },
+                InputField {
+                    label: "Working directory",
+                    value: "/tmp/repo".into(),
+                    placeholder: "",
+                    cursor_pos: 9,
+                },
+                InputField {
+                    label: "Details",
+                    value: "Line one".into(),
+                    placeholder: "",
+                    cursor_pos: 8,
+                },
+                schedule_field,
+            ],
+            active_field: 0,
+        };
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        handle_task_form_key(&mut app, enter).unwrap();
+        assert!(matches!(
+            app.input_mode,
+            InputMode::TaskForm {
+                active_field: 1,
+                ..
+            }
+        ));
+        assert_eq!(app.store.get_task(&task.id).unwrap().title, "Old");
+
+        handle_task_form_key(&mut app, enter).unwrap();
+        handle_task_form_key(&mut app, enter).unwrap();
+        let InputMode::TaskForm {
+            fields,
+            active_field,
+            ..
+        } = &app.input_mode
+        else {
+            panic!("expected edit form");
+        };
+        assert_eq!(*active_field, 2);
+        assert_eq!(fields[2].value, "Line one\n");
+
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        handle_task_form_key(&mut app, tab).unwrap();
+        handle_task_form_key(&mut app, tab).unwrap();
+        handle_task_form_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        )
+        .unwrap();
+        handle_task_form_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        assert!(matches!(app.input_mode, InputMode::Normal));
+        let saved = app.store.get_task(&task.id).unwrap();
+        assert_eq!(saved.title, "New");
+        assert_eq!(saved.description, "Line one");
+        assert_eq!(saved.repo_path, "/tmp/repo");
+        assert!(!saved.is_meta);
+        let schedule = saved.schedule.unwrap();
+        assert_eq!(schedule.at, 1);
+        assert_eq!(schedule.config.profile, "saved-profile");
+        assert_eq!(schedule.error.as_deref(), Some("failed launch"));
+
+        app.store
+            .update_backlog_task(
+                &task.id,
+                &saved.title,
+                &saved.description,
+                &saved.repo_path,
+                false,
+                Some(None),
+            )
+            .unwrap();
+        assert!(app.store.get_task(&task.id).unwrap().schedule.is_none());
+    }
+
+    #[test]
+    fn title_only_edit_uses_dialog_enter_or_ctrl_s_to_save() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let task = store.create_task("Old", "Details", "/tmp/repo").unwrap();
+        let mut app = App::new(store, None).unwrap();
+        let edit_form = || InputMode::EditTask {
+            task_id: task.id.clone(),
+            fields: vec![InputField {
+                label: "Title",
+                value: "New".into(),
+                placeholder: "",
+                cursor_pos: 3,
+            }],
+            active_field: 0,
+        };
+        app.input_mode = edit_form();
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        handle_edit_task_key(&mut app, enter).unwrap();
+        assert!(matches!(
+            app.input_mode,
+            InputMode::EditTask {
+                active_field: 1,
+                ..
+            }
+        ));
+        assert_eq!(app.store.get_task(&task.id).unwrap().title, "Old");
+        handle_edit_task_key(&mut app, enter).unwrap();
+        assert_eq!(app.store.get_task(&task.id).unwrap().title, "New");
+
+        app.input_mode = edit_form();
+        handle_edit_task_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        )
+        .unwrap();
+        assert!(matches!(app.input_mode, InputMode::Normal));
+        assert_eq!(app.store.get_task(&task.id).unwrap().description, "Details");
+    }
+
+    #[test]
+    fn lane_arrows_navigate_without_reordering() {
+        let mut app = App::new(TaskStore::open_in_memory().unwrap(), None).unwrap();
+        app.open_lane_config();
+
+        handle_lane_config_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)).unwrap();
+
+        let InputMode::ConfigureLanes { lanes, selected } = &app.input_mode else {
+            panic!("expected lane configuration mode");
+        };
+        assert_eq!(*selected, 1);
+        assert_eq!(lanes[0].status, TaskStatus::Backlog);
+        assert_eq!(lanes[1].status, TaskStatus::Running);
+    }
+
+    #[test]
+    fn shifted_lane_arrows_reorder_and_follow_lane() {
+        let mut app = App::new(TaskStore::open_in_memory().unwrap(), None).unwrap();
+        app.open_lane_config();
+
+        handle_lane_config_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT))
+            .unwrap();
+
+        let InputMode::ConfigureLanes { lanes, selected } = &app.input_mode else {
+            panic!("expected lane configuration mode");
+        };
+        assert_eq!(*selected, 1);
+        assert_eq!(lanes[0].status, TaskStatus::Running);
+        assert_eq!(lanes[1].status, TaskStatus::Backlog);
     }
 }

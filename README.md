@@ -44,19 +44,34 @@ ab board
 
 Press `n` to create a task and `Enter` to start it. Agentboard creates the
 worktree, starts the agent, and shows its live progress. Tasks move through
-Backlog, Running, Blocked, and Done; select a task and press `Enter` to start,
+Backlog, Running, Blocked, Review, and Done; select a task and press `Enter` to start,
 attach, or resume it as appropriate. There is also a hidden **Keep** lane for
 unfinished work that is neither blocked nor done — a sketch of an idea worth
 revisiting later. Press `k` to send the selected task to Keep, and `v` to
-show or hide the lane. When entering a session you start in the
+configure which lanes are visible and their order. When entering a session you start in the
 agent window. Each task also has a shell window rooted in the same worktree:
 switch with `Ctrl+b s` (or `Ctrl+b 1`/`p`) and return to the agent with
 `Ctrl+b a` (or `Ctrl+b 0`/`n`). You can scroll with `Ctrl+b [` and leave the
 scroll mode with `Esc`. Switch from the session back to the board with
 `Ctrl+b d`.
 
+Link existing tasks with `ab depends add <task> <prerequisite>`. Related tasks
+share a colored mark on the board, and their cards show a stage such as `2/3`
+plus any unfinished prerequisites. Parallel tasks share a stage. Dependencies
+are advisory: they do not prevent manual or scheduled starts. Inspect links
+with `ab depends list <task>` or `ab show <task>`, and remove a link with
+`ab depends remove <task> <prerequisite>`.
+
 For tasks that manage the Agentboard board or its tasks, enable `Meta task` in
 the New Task form. See [Meta tasks](docs/META_TASKS.md).
+
+Every Agentboard agent session also has the `agentboard-board` skill available.
+Ask a project agent to inspect or create board tasks in the normal conversation;
+the skill gives it the `ab` CLI workflow without changing its working directory.
+Opening `ab board` installs the skill for Kiro, Codex, and Copilot. Agentboard
+also checks the selected CLI's skill when it starts or resumes a task through
+the CLI. Existing live agent processes may need to be restarted to discover a
+newly installed skill.
 
 Every task has an editable working directory: Git directories run in an
 isolated worktree, while other directories are used directly.
@@ -67,9 +82,12 @@ Essential controls:
 |-----|--------|
 | `n` | Create a task |
 | `Enter` | Start, attach to, or resume the selected task |
+| `D` | Advance Blocked → Review → Done |
 | `p` | Send a quick prompt |
 | `k` | Send the selected task to the Keep lane |
-| `v` | Show or hide the Keep lane |
+| `v` / `L` | Configure visible lanes and their order |
+| `V` | Reveal all configured lanes for the current session |
+| `x` | Delete the selected task (confirm if it has unmerged or uncommitted work) |
 | `?` | Show board help |
 | `q` / `Esc` | Quit the board or exit scroll mode in the session |
 | `Ctrl+b`, then `d` | Detach from an agent session and return to the board |
@@ -78,6 +96,10 @@ Essential controls:
 See the
 [complete TUI keybinding reference](docs/TUI_KEYBINDINGS.md) for task actions,
 navigation, and quick prompts.
+
+Deleting a task stops its session first, then removes it from the board while
+worktree and branch cleanup runs in the background. Failed cleanup is retained
+and retried the next time the board starts.
 
 ## Choose an agent, model, or mode
 
