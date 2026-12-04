@@ -6,6 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
+use crate::dependencies::DependencyView;
 use crate::prompts::QUICK_PROMPTS;
 use crate::store::TaskStatus;
 
@@ -17,6 +18,7 @@ use super::app::{App, InputField, InputMode, PendingAction, REFRESH_INTERVAL};
 
 pub fn ui(frame: &mut Frame, app: &App) {
     let size = frame.area();
+    let dependency_view = DependencyView::new(&app.tasks, &app.dependencies);
 
     // Main vertical layout: header(1) | body | action bar(1) | status bar(1)
     let main_chunks = Layout::default()
@@ -37,8 +39,8 @@ pub fn ui(frame: &mut Frame, app: &App) {
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(main_chunks[1]);
 
-    render_columns(frame, app, body_chunks[0]);
-    render_detail_sidebar(frame, app, body_chunks[1]);
+    render_columns(frame, app, &dependency_view, body_chunks[0]);
+    render_detail_sidebar(frame, app, &dependency_view, body_chunks[1]);
 
     render_action_bar(frame, app, main_chunks[2]);
     render_status_bar(frame, app, main_chunks[3]);
@@ -166,7 +168,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 // Kanban columns
 // ---------------------------------------------------------------------------
 
-fn render_columns(frame: &mut Frame, app: &App, area: Rect) {
+fn render_columns(frame: &mut Frame, app: &App, dependencies: &DependencyView, area: Rect) {
     let constraints: Vec<Constraint> = app
         .columns
         .iter()
@@ -208,7 +210,12 @@ fn render_columns(frame: &mut Frame, app: &App, area: Rect) {
             .enumerate()
             .map(|(j, task)| {
                 let short_id: String = task.id.chars().take(8).collect();
-                let max_title_len = inner.width.saturating_sub(2) as usize;
+                let dependency = dependencies.card(&task.id);
+                let max_title_len =
+                    inner
+                        .width
+                        .saturating_sub(if dependency.is_some() { 4 } else { 2 })
+                        as usize;
                 let title_display = if task.is_meta {
                     format!(
                         "◆ {}",
@@ -250,7 +257,7 @@ fn render_columns(frame: &mut Frame, app: &App, area: Rect) {
                     Style::default().fg(Color::DarkGray)
                 };
 
-                let subtitle = match &task.schedule {
+                let schedule_or_id = match &task.schedule {
                     Some(schedule) if schedule.error.is_some() => "Scheduled start failed".into(),
                     Some(schedule) => chrono::DateTime::from_timestamp(schedule.at, 0)
                         .map(|at| {
@@ -262,16 +269,43 @@ fn render_columns(frame: &mut Frame, app: &App, area: Rect) {
                         .unwrap_or_else(|| "Scheduled start".into()),
                     None => format!("[{short_id}]"),
                 };
-                let lines = vec![
-                    Line::from(vec![
-                        Span::styled(title_display, style),
-                        Span::styled(
-                            alive_indicator.to_string(),
-                            Style::default().fg(Color::Green),
-                        ),
-                    ]),
+                let subtitle = dependency.map_or_else(
+                    || schedule_or_id.clone(),
+                    |dependency| format!("{}/{}", dependency.step, dependency.total_steps),
+                );
+                let mut title_spans = Vec::new();
+                if let Some(dependency) = dependency {
+                    title_spans.push(Span::styled(
+                        "▌ ",
+                        Style::default().fg(dependency_color(dependency.color_index)),
+                    ));
+                }
+                title_spans.extend([
+                    Span::styled(title_display, style),
+                    Span::styled(
+                        alive_indicator.to_string(),
+                        Style::default().fg(Color::Green),
+                    ),
+                ]);
+                let mut lines = vec![
+                    Line::from(title_spans),
                     Line::from(Span::styled(subtitle, id_style)),
                 ];
+                if let Some(dependency) = dependency {
+                    if dependency.waiting_on > 0 {
+                        lines.push(Line::from(Span::styled(
+                            format!("Needs {}", dependency.waiting_on),
+                            if is_selected {
+                                id_style
+                            } else {
+                                Style::default().fg(Color::Yellow)
+                            },
+                        )));
+                    }
+                }
+                if dependency.is_some() && task.schedule.is_some() {
+                    lines.push(Line::from(Span::styled(schedule_or_id, id_style)));
+                }
 
                 ListItem::new(lines)
             })
@@ -286,7 +320,7 @@ fn render_columns(frame: &mut Frame, app: &App, area: Rect) {
 // Detail sidebar
 // ---------------------------------------------------------------------------
 
-fn render_detail_sidebar(frame: &mut Frame, app: &App, area: Rect) {
+fn render_detail_sidebar(frame: &mut Frame, app: &App, dependencies: &DependencyView, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
@@ -345,6 +379,42 @@ fn render_detail_sidebar(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(alive_str, Style::default().fg(Color::Green)),
         ]),
     ];
+
+    if let Some(card) = dependencies.card(&task.id) {
+        meta_lines.push(Line::from(vec![
+            Span::styled("Graph: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("▌", Style::default().fg(dependency_color(card.color_index))),
+            Span::raw(format!(" step {}/{}", card.step, card.total_steps)),
+            if card.waiting_on > 0 {
+                Span::styled(
+                    format!(" · waiting on {}", card.waiting_on),
+                    Style::default().fg(Color::Yellow),
+                )
+            } else {
+                Span::styled(" · ready", Style::default().fg(Color::Green))
+            },
+        ]));
+        for id in dependencies.prerequisites(&task.id) {
+            if let Some(related) = app.tasks.iter().find(|candidate| &candidate.id == id) {
+                meta_lines.push(Line::from(format!(
+                    "  needs {} [{}] {}",
+                    &id[..8],
+                    related.status,
+                    truncate_title(&related.title, inner.width.saturating_sub(22) as usize)
+                )));
+            }
+        }
+        for id in dependencies.dependents(&task.id) {
+            if let Some(related) = app.tasks.iter().find(|candidate| &candidate.id == id) {
+                meta_lines.push(Line::from(format!(
+                    "  before {} [{}] {}",
+                    &id[..8],
+                    related.status,
+                    truncate_title(&related.title, inner.width.saturating_sub(22) as usize)
+                )));
+            }
+        }
+    }
 
     let windows = task
         .tmux_session
@@ -1369,6 +1439,20 @@ pub fn color_for_status(status: &TaskStatus) -> Color {
     }
 }
 
+fn dependency_color(index: usize) -> Color {
+    const COLORS: [Color; 8] = [
+        Color::LightBlue,
+        Color::LightMagenta,
+        Color::LightGreen,
+        Color::LightCyan,
+        Color::LightYellow,
+        Color::LightRed,
+        Color::Blue,
+        Color::Magenta,
+    ];
+    COLORS[index % COLORS.len()]
+}
+
 /// Center a rectangle with the given percentage width and height inside `r`.
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
@@ -1437,6 +1521,39 @@ mod tests {
     use crate::tui::app::{App, InputMode, PendingAction};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+
+    #[test]
+    fn dependency_card_and_sidebar_show_stage_and_waiting_prerequisite() {
+        let store = TaskStore::open_in_memory().unwrap();
+        let prerequisite = store.create_task("Design", "", "/tmp/repo").unwrap();
+        let dependent = store.create_task("Implement", "", "/tmp/repo").unwrap();
+        store
+            .add_dependency(&dependent.id, &prerequisite.id)
+            .unwrap();
+        let mut app = App::new(store, None).unwrap();
+        app.selected_row = 1;
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| super::ui(frame, &app)).unwrap();
+        let rows: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(100)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(rows.iter().any(|row| row.contains("2/2")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("Needs 1")), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("needs ") && row.contains("Design")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("waiting on 1")),
+            "{rows:?}"
+        );
+    }
 
     #[test]
     fn task_sidepane_shows_session_window_count_and_commands() {
