@@ -10,7 +10,7 @@ use crate::config;
 /// Marker printed after the agent command exits, followed by the exit code.
 /// The orchestrator watches captured pane output for this pattern.
 pub const EXIT_MARKER: &str = "AB_AGENT_EXIT:";
-pub const SUPPORTED_AGENTS: &[&str] = &["kiro-cli", "codex", "copilot"];
+pub const SUPPORTED_AGENTS: &[&str] = &["kiro-cli", "codex", "copilot", "pi"];
 
 /// Trait implemented by every agent backend (kiro-cli, codex, aider, etc.).
 pub trait AgentHarness {
@@ -317,12 +317,59 @@ impl AgentHarness for CopilotHarness {
     }
 }
 
+/// Harness for the `pi` interactive coding agent.
+///
+/// Pi accepts the initial message positionally and continues the latest
+/// project session with `--continue`.
+pub struct PiHarness;
+
+impl AgentHarness for PiHarness {
+    fn spawn_command(&self, prompt: &str) -> String {
+        wrap_with_exit_marker(&configured_command("pi", false, Some(prompt)))
+    }
+
+    fn name(&self) -> &str {
+        "pi"
+    }
+
+    fn start_command(&self) -> String {
+        wrap_with_exit_marker(&configured_command("pi", false, None))
+    }
+
+    fn process_name(&self) -> &str {
+        "pi"
+    }
+
+    fn is_active(&self, visible: &str) -> bool {
+        // Pi 1.8 embeds its spinner in the editor's top border.
+        visible.lines().rev().take(8).any(|line| {
+            let line = line.trim_start();
+            let border_spinner = line.strip_prefix('─').is_some_and(|border| {
+                border
+                    .trim_start_matches('─')
+                    .trim_start()
+                    .starts_with(|ch: char| ('\u{2801}'..='\u{28ff}').contains(&ch))
+            });
+            border_spinner
+                || (contains_case_insensitive(line, "working")
+                    && contains_case_insensitive(line, "esc to interrupt"))
+        })
+    }
+
+    fn is_idle(&self, visible: &str) -> bool {
+        // Pi keeps its editor visible while waiting for another message or
+        // user input. A working status line is the reliable busy signal.
+        !self.is_active(visible)
+    }
+}
+
 /// Return a harness for a supported agent name.
 pub fn harness_for(agent: &str) -> Option<Box<dyn AgentHarness>> {
     match agent {
         "kiro-cli" => Some(Box::new(KiroCliHarness)),
         "codex" => Some(Box::new(CodexHarness)),
         "copilot" => Some(Box::new(CopilotHarness)),
+        "pi" => Some(Box::new(PiHarness)),
         _ => None,
     }
 }
@@ -479,6 +526,34 @@ mod tests {
         let command = harness.start_command();
         assert!(command.starts_with("'copilot' '-C' '.'"));
         assert!(!command.contains("--interactive"));
+    }
+
+    #[test]
+    fn pi_spawn_resume_and_start_commands_use_interactive_sessions() {
+        let cfg = config::builtin_effective("pi", "interactive").unwrap();
+        let spawn = wrap_with_exit_marker(&format_command(&cfg, false, Some("implement it")));
+        assert!(spawn.starts_with("'pi' 'implement it'"));
+        assert!(spawn.contains(EXIT_MARKER));
+        assert_eq!(format_command(&cfg, false, None), "'pi'");
+        assert_eq!(format_command(&cfg, true, None), "'pi' '--continue'");
+
+        let unattended = config::builtin_effective("pi", "unattended").unwrap();
+        assert!(
+            format_command(&unattended, false, Some("task")).starts_with("'pi' '--approve' 'task'")
+        );
+        assert!(format_command(&cfg, false, Some("it's $HOME")).contains("'it'\\''s $HOME'"));
+    }
+
+    #[test]
+    fn pi_harness_reports_process_and_completion_state() {
+        let harness = PiHarness;
+        assert_eq!(harness.name(), "pi");
+        assert_eq!(harness.process_name(), "pi");
+        assert!(harness.is_idle("Type a message…\n\nmodel • provider"));
+        assert!(harness.is_idle("Do you want me to proceed?\nType a message…"));
+        assert!(harness.is_active("── ⠋ Working ─────"));
+        assert!(!harness.is_idle("✻ Working (3s · esc to interrupt)"));
+        assert!(harness.is_idle("interrupt is available in the editor help"));
     }
 
     #[test]
