@@ -28,7 +28,7 @@ fn install_board_skills_at(home: &Path) -> Result<()> {
 
 fn install_board_skill_at(home: &Path, agent_name: &str) -> Result<()> {
     let parent = match agent_name {
-        "codex" | "copilot" => home.join(".agents/skills"),
+        "codex" | "copilot" | "pi" => home.join(".agents/skills"),
         "kiro-cli" => home.join(".kiro/skills"),
         other => bail!("unsupported agent CLI for board skill: {other}"),
     };

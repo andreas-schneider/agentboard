@@ -340,12 +340,26 @@ impl AgentHarness for PiHarness {
         "pi"
     }
 
-    fn idle_patterns(&self) -> &[&str] {
-        &["send a message", "/help for commands"]
+    fn is_active(&self, visible: &str) -> bool {
+        // Pi 1.8 embeds its spinner in the editor's top border.
+        visible.lines().rev().take(8).any(|line| {
+            let line = line.trim_start();
+            let border_spinner = line.strip_prefix('─').is_some_and(|border| {
+                border
+                    .trim_start_matches('─')
+                    .trim_start()
+                    .starts_with(|ch: char| ('\u{2801}'..='\u{28ff}').contains(&ch))
+            });
+            border_spinner
+                || (contains_case_insensitive(line, "working")
+                    && contains_case_insensitive(line, "esc to interrupt"))
+        })
     }
 
-    fn active_patterns(&self) -> &[&str] {
-        &["esc to interrupt", "working…", "working..."]
+    fn is_idle(&self, visible: &str) -> bool {
+        // Pi keeps its editor visible while waiting for another message or
+        // user input. A working status line is the reliable busy signal.
+        !self.is_active(visible)
     }
 }
 
@@ -517,14 +531,11 @@ mod tests {
     #[test]
     fn pi_spawn_resume_and_start_commands_use_interactive_sessions() {
         let cfg = config::builtin_effective("pi", "interactive").unwrap();
-        let harness = PiHarness;
-        let spawn = harness.spawn_command("implement it");
+        let spawn = wrap_with_exit_marker(&format_command(&cfg, false, Some("implement it")));
         assert!(spawn.starts_with("'pi' 'implement it'"));
         assert!(spawn.contains(EXIT_MARKER));
-        assert!(harness.start_command().starts_with("'pi'; __ab_ec=$?"));
-        assert!(harness
-            .resume_command("ignored")
-            .starts_with("'pi' '--continue'"));
+        assert_eq!(format_command(&cfg, false, None), "'pi'");
+        assert_eq!(format_command(&cfg, true, None), "'pi' '--continue'");
 
         let unattended = config::builtin_effective("pi", "unattended").unwrap();
         assert!(
@@ -538,8 +549,11 @@ mod tests {
         let harness = PiHarness;
         assert_eq!(harness.name(), "pi");
         assert_eq!(harness.process_name(), "pi");
-        assert!(harness.is_idle("/help for commands"));
-        assert!(!harness.is_idle("Working… esc to interrupt"));
+        assert!(harness.is_idle("Type a message…\n\nmodel • provider"));
+        assert!(harness.is_idle("Do you want me to proceed?\nType a message…"));
+        assert!(harness.is_active("── ⠋ Working ─────"));
+        assert!(!harness.is_idle("✻ Working (3s · esc to interrupt)"));
+        assert!(harness.is_idle("interrupt is available in the editor help"));
     }
 
     #[test]
