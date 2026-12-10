@@ -109,8 +109,9 @@ fn main() -> Result<()> {
                 None if meta => orchestrator::suggested_meta_workspace()?,
                 None => std::env::current_dir()?.to_string_lossy().into_owned(),
             };
-            let schedule = schedule::prepare(at.as_deref().unwrap_or_default())?;
-            let task = store.create_scheduled_task(&title, desc, &workspace, meta, schedule)?;
+            let schedule = schedule::prepare(at.as_deref().unwrap_or_default(), None)?;
+            let task =
+                store.create_scheduled_task(&title, desc, &workspace, meta, None, schedule)?;
             println!("Created task: {} ({})", task.title, &task.id[..8]);
             if let Some(schedule) = task.schedule {
                 println!(
@@ -131,8 +132,11 @@ fn main() -> Result<()> {
                 store.set_schedule(&task.id, None)?;
                 println!("Cleared scheduled start for {}", &task.id[..8]);
             } else {
-                let schedule = schedule::prepare(at.as_deref().unwrap_or_default())?
-                    .ok_or_else(|| anyhow::anyhow!("Specify a future start time"))?;
+                let schedule = schedule::prepare(
+                    at.as_deref().unwrap_or_default(),
+                    task.agent_cli.as_deref(),
+                )?
+                .ok_or_else(|| anyhow::anyhow!("Specify a future start time"))?;
                 store.set_schedule(&task.id, Some(&schedule))?;
                 println!(
                     "Starts {} · {} / {}",
@@ -148,9 +152,6 @@ fn main() -> Result<()> {
             skip_setup,
         } => {
             let task = store.get_task(&task_id)?;
-            if task.schedule.is_none() {
-                check_agent_program()?;
-            }
             let updated = orchestrator::start_task_with_options(&store, &task, skip_setup)?;
             println!(
                 "Started task {} in tmux session '{}'",
@@ -228,7 +229,6 @@ fn main() -> Result<()> {
                     eprintln!("Could not restart scheduler: {error:#}");
                 }
             }
-            check_agent_program()?;
             // Resolve repo path to absolute if provided
             let repo_filter = repo.map(|r| {
                 std::path::Path::new(&r)
@@ -356,24 +356,6 @@ fn print_dependencies(store: &TaskStore, task: &store::Task) -> Result<()> {
         if let Some(related) = tasks.iter().find(|candidate| &candidate.id == id) {
             println!("  {} [{}] {}", &id[..8], related.status, related.title);
         }
-    }
-    Ok(())
-}
-
-fn check_agent_program() -> Result<()> {
-    let cfg = config::load()?;
-    let effective = config::effective(&cfg, None)?;
-    if !config::program_available(&effective.program) {
-        let config_path = config::path()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "your user configuration file".to_owned());
-        anyhow::bail!(
-                "Configured agent CLI '{}' (agent '{}') was not found on PATH. Install it, make sure it is executable, or update '{}' ([agents.{}.program]). Currently supported CLIs are kiro-cli, codex, and copilot.",
-                effective.program,
-                effective.agent,
-                config_path,
-                effective.agent
-            );
     }
     Ok(())
 }

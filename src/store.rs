@@ -78,6 +78,11 @@ impl FromStr for TaskStatus {
 // Task
 // ---------------------------------------------------------------------------
 
+pub struct BacklogOptions<'a> {
+    pub is_meta: bool,
+    pub agent_cli_change: Option<Option<&'a str>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Task {
     pub id: String,
@@ -339,7 +344,7 @@ impl TaskStore {
         repo_path: &str,
         is_meta: bool,
     ) -> Result<Task> {
-        self.create_scheduled_task(title, description, repo_path, is_meta, None)
+        self.create_scheduled_task(title, description, repo_path, is_meta, None, None)
     }
 
     pub fn create_scheduled_task(
@@ -348,6 +353,7 @@ impl TaskStore {
         description: &str,
         repo_path: &str,
         is_meta: bool,
+        agent_cli: Option<&str>,
         schedule: Option<Schedule>,
     ) -> Result<Task> {
         let transaction = schedule
@@ -367,7 +373,7 @@ impl TaskStore {
             worktree_path: None,
             branch_name: None,
             tmux_session: None,
-            agent_cli: None,
+            agent_cli: agent_cli.map(str::to_owned),
             created_at: now.clone(),
             updated_at: now,
             schedule,
@@ -482,6 +488,17 @@ impl TaskStore {
 
     fn write_schedule(&self, id: &str, schedule: Option<&Schedule>) -> Result<()> {
         if let Some(schedule) = schedule {
+            let agent_cli: Option<String> =
+                self.conn
+                    .query_row("SELECT agent_cli FROM tasks WHERE id = ?1", [id], |row| {
+                        row.get(0)
+                    })?;
+            anyhow::ensure!(
+                agent_cli
+                    .as_ref()
+                    .is_none_or(|cli| *cli == schedule.config.agent),
+                "The task's agent CLI changed. Reopen the dialog and try again."
+            );
             let changed = self.conn.execute(
                 "INSERT INTO task_schedules (task_id, start_at, launch_config)
                  SELECT id, ?2, ?3 FROM tasks WHERE id = ?1 AND status = 'Backlog'
@@ -735,15 +752,25 @@ impl TaskStore {
         title: &str,
         description: &str,
         repo_path: &str,
-        is_meta: bool,
+        options: BacklogOptions<'_>,
         schedule_change: Option<Option<&Schedule>>,
     ) -> Result<()> {
         let transaction = self.launch_transaction()?;
         self.update_task_details(id, title, description, repo_path)?;
         self.conn.execute(
             "UPDATE tasks SET is_meta = ?1 WHERE id = ?2",
-            params![is_meta, id],
+            params![options.is_meta, id],
         )?;
+        if let Some(agent_cli) = options.agent_cli_change {
+            anyhow::ensure!(
+                schedule_change.is_some() || self.get_task(id)?.schedule.is_none(),
+                "The task's schedule changed. Reopen the task dialog and try again."
+            );
+            self.conn.execute(
+                "UPDATE tasks SET agent_cli = ?1 WHERE id = ?2",
+                params![agent_cli, id],
+            )?;
+        }
         if let Some(schedule) = schedule_change {
             self.write_schedule(id, schedule)?;
         }

@@ -164,32 +164,33 @@ pub fn load() -> Result<FileConfig> {
 }
 
 pub fn effective(config: &FileConfig, requested_agent: Option<&str>) -> Result<EffectiveConfig> {
-    let agent = requested_agent
-        .map(str::to_owned)
-        .or_else(|| CLI_OVERRIDES.get().and_then(|o| o.agent.clone()))
+    let default_agent = CLI_OVERRIDES
+        .get()
+        .and_then(|o| o.agent.clone())
         .or_else(|| std::env::var("AGENTBOARD_AGENT").ok())
         .or_else(|| config.agent.clone())
         .unwrap_or_else(|| "kiro-cli".to_owned());
+    let agent = requested_agent.unwrap_or(&default_agent);
     let profile = std::env::var("AGENTBOARD_PROFILE")
         .ok()
         .or_else(|| config.profile.clone())
         .unwrap_or_else(|| "interactive".to_owned());
 
     let builtin = builtin_config()?;
-    let builtin_agent_opts = builtin.agents.get(&agent).cloned().unwrap_or_default();
+    let builtin_agent_opts = builtin.agents.get(agent).cloned().unwrap_or_default();
     let builtin_profile_opts = builtin
         .profiles
         .get(&profile)
-        .and_then(|agents| agents.get(&agent))
+        .and_then(|agents| agents.get(agent))
         .cloned()
         .unwrap_or_default();
     let profile_opts = config
         .profiles
         .get(&profile)
-        .and_then(|agents| agents.get(&agent))
+        .and_then(|agents| agents.get(agent))
         .cloned()
         .unwrap_or_default();
-    let agent_opts = config.agents.get(&agent).cloned().unwrap_or_default();
+    let agent_opts = config.agents.get(agent).cloned().unwrap_or_default();
 
     let mut args = agent_opts
         .args
@@ -207,6 +208,7 @@ pub fn effective(config: &FileConfig, requested_agent: Option<&str>) -> Result<E
         })?;
     let model = CLI_OVERRIDES
         .get()
+        .filter(|_| agent == default_agent)
         .and_then(|o| o.model.clone())
         .or_else(|| agent_opts.model.or(profile_opts.model));
     if let Some(model) = &model {
@@ -219,7 +221,7 @@ pub fn effective(config: &FileConfig, requested_agent: Option<&str>) -> Result<E
     }
 
     Ok(EffectiveConfig {
-        agent: agent.clone(),
+        agent: agent.to_owned(),
         profile: profile.clone(),
         program: agent_opts
             .program

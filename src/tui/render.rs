@@ -3,7 +3,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::dependencies::DependencyView;
@@ -53,7 +53,9 @@ pub fn ui(frame: &mut Frame, app: &App) {
     match &app.input_mode {
         InputMode::TaskForm { .. } => render_task_form(frame, app, size),
         InputMode::EditTask { .. } => render_edit_task_form(frame, app, size),
-        InputMode::ScheduleTask { field, .. } => render_schedule_dialog(frame, field, size),
+        InputMode::ScheduleTask {
+            field, agent_cli, ..
+        } => render_schedule_dialog(frame, field, agent_cli.as_deref(), size),
         InputMode::SendMessage { .. } => render_send_message(frame, app, size),
         InputMode::Confirm { .. } => render_confirm_dialog(frame, app, size),
         InputMode::QuickPrompts => render_quick_prompts(frame, app, size),
@@ -791,6 +793,7 @@ fn render_task_form(frame: &mut Frame, app: &App, area: Rect) {
         editing,
         fields,
         active_field,
+        agent,
         is_meta,
         ..
     } = &app.input_mode
@@ -822,12 +825,15 @@ fn render_task_form(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(overlay);
     frame.render_widget(block, overlay);
 
+    let slots = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(2),
+    ])
+    .split(inner);
     let toggle_active = *active_field == fields.len();
-    let fields_area = Rect {
-        height: inner.height.saturating_sub(3),
-        ..inner
-    };
-    render_task_form_fields(frame, fields, *active_field, fields_area);
+    render_task_form_fields(frame, fields, *active_field, slots[0]);
     let toggle = if *is_meta {
         "[x] Meta task — adds Agentboard board/task context"
     } else {
@@ -841,11 +847,19 @@ fn render_task_form(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             Color::DarkGray
         })),
-        Rect {
-            y: inner.y + inner.height.saturating_sub(3),
-            height: 1,
-            ..inner
-        },
+        slots[1],
+    );
+    let agent_active = *active_field == fields.len() + 1;
+    let agent_label = agent.selected.as_deref().unwrap_or(&agent.default_label);
+    frame.render_widget(
+        Paragraph::new(format!("Agent CLI: {agent_label}  ▾")).style(Style::default().fg(
+            if agent_active {
+                Color::Cyan
+            } else {
+                Color::Reset
+            },
+        )),
+        slots[2],
     );
     let field = &fields[3];
     let original = editing.as_ref().and_then(|(_, schedule)| schedule.as_ref());
@@ -855,15 +869,60 @@ fn render_task_form(frame: &mut Frame, app: &App, area: Rect) {
         frame,
         field,
         original,
-        Rect {
-            y: inner.y + inner.height.saturating_sub(2),
-            height: inner.height.min(2),
-            ..inner
-        },
+        agent.selected.as_deref(),
+        agent.selected != agent.original,
+        slots[3],
     );
+
+    if let Some(picker) = &agent.picker {
+        let height = (picker.options.len() as u16 + 2).min(area.height);
+        let width = area.width.min(76);
+        let popup = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+        let items = picker
+            .options
+            .iter()
+            .map(|option| {
+                let mark = if option.cli == agent.selected.as_deref() {
+                    "✓"
+                } else {
+                    " "
+                };
+                let label = format!("{mark} {}", option.label);
+                match &option.unavailable {
+                    Some(reason) => ListItem::new(format!("{label} · {reason}"))
+                        .style(Style::default().fg(Color::DarkGray)),
+                    None => ListItem::new(label),
+                }
+            })
+            .collect::<Vec<_>>();
+        let list = List::new(items)
+            .block(
+                Block::bordered()
+                    .title(" Agent CLI (↑/↓, Enter, Esc) ")
+                    .border_style(Style::default().fg(Color::Cyan)),
+            )
+            .highlight_symbol("› ")
+            .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        frame.render_widget(Clear, popup);
+        frame.render_stateful_widget(
+            list,
+            popup,
+            &mut ListState::default().with_selected(Some(picker.cursor)),
+        );
+    }
 }
 
-fn render_schedule_dialog(frame: &mut Frame, field: &InputField, area: Rect) {
+fn render_schedule_dialog(
+    frame: &mut Frame,
+    field: &InputField,
+    agent_cli: Option<&str>,
+    area: Rect,
+) {
     let area = centered_rect(86, 45, area);
     let block = Block::bordered().title(" Schedule start · Enter save · F4 clear · Esc cancel ");
     let inner = block.inner(area);
@@ -871,16 +930,30 @@ fn render_schedule_dialog(frame: &mut Frame, field: &InputField, area: Rect) {
     frame.render_widget(block, area);
     let chunks = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(inner);
     render_task_form_fields(frame, std::slice::from_ref(field), 0, chunks[0]);
-    render_schedule_hint(frame, field, None, chunks[1]);
+    render_schedule_hint(frame, field, None, agent_cli, false, chunks[1]);
 }
 
 fn render_schedule_hint(
     frame: &mut Frame,
     field: &InputField,
     original: Option<&crate::schedule::Schedule>,
+    agent_cli: Option<&str>,
+    agent_changed: bool,
     area: Rect,
 ) {
-    let preview = if let Some(schedule) = original {
+    let preview = if let Some(schedule) = original.filter(|_| agent_changed) {
+        crate::config::load()
+            .and_then(|file| crate::config::effective(&file, agent_cli))
+            .map(|cfg| {
+                format!(
+                    "{} · {} / {}",
+                    crate::schedule::display(schedule.at),
+                    cfg.agent,
+                    cfg.profile
+                )
+            })
+            .unwrap_or_else(|error| error.to_string())
+    } else if let Some(schedule) = original {
         format!(
             "{} · {} / {}",
             crate::schedule::display(schedule.at),
@@ -890,7 +963,7 @@ fn render_schedule_hint(
     } else if field.value.trim().is_empty() {
         crate::schedule::PLACEHOLDER.to_owned()
     } else {
-        crate::schedule::preview(&field.value).unwrap_or_else(|error| error.to_string())
+        crate::schedule::preview(&field.value, agent_cli).unwrap_or_else(|error| error.to_string())
     };
     frame.render_widget(
         Paragraph::new(vec![
@@ -1176,11 +1249,19 @@ fn render_edit_task_form(frame: &mut Frame, app: &App, area: Rect) {
 
     if let InputMode::EditTask {
         ref fields,
+        ref agent_cli,
         active_field,
         ..
     } = app.input_mode
     {
-        render_task_form_fields(frame, fields, active_field, inner);
+        let rows = Layout::vertical([Constraint::Length(3), Constraint::Length(1)]).split(inner);
+        render_task_form_fields(frame, fields, active_field, rows[0]);
+        if let Some(cli) = agent_cli {
+            frame.render_widget(
+                Paragraph::new(format!("Agent CLI: {cli} (read-only)")),
+                rows[1],
+            );
+        }
     }
 }
 

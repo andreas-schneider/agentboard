@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 
 use crate::config;
 use crate::orchestrator;
-use crate::store::{Task, TaskDependency, TaskStatus, TaskStore};
+use crate::store::{BacklogOptions, Task, TaskDependency, TaskStatus, TaskStore};
 use crate::tmux;
 
 // ---------------------------------------------------------------------------
@@ -38,24 +38,24 @@ pub enum InputMode {
         editing: Option<(String, Option<crate::schedule::Schedule>)>,
         fields: Vec<InputField>,
         active_field: usize,
+        agent: Box<AgentSelection>,
         is_meta: bool,
         previous_working_directory: Option<String>,
     },
     /// Renaming a task outside the backlog.
     EditTask {
         task_id: String,
+        agent_cli: Option<String>,
         fields: Vec<InputField>,
         active_field: usize,
     },
     ScheduleTask {
         task_id: String,
         field: InputField,
+        agent_cli: Option<String>,
     },
     /// Sending a message/command to a running agent.
-    SendMessage {
-        input: String,
-        cursor_pos: usize,
-    },
+    SendMessage { input: String, cursor_pos: usize },
     /// Confirming a destructive action (delete, kill).
     Confirm {
         prompt: String,
@@ -68,6 +68,75 @@ pub enum InputMode {
         lanes: Vec<LaneSetting>,
         selected: usize,
     },
+}
+
+pub struct AgentSelection {
+    pub original: Option<String>,
+    pub selected: Option<String>,
+    pub default_label: String,
+    pub picker: Option<AgentPicker>,
+}
+
+pub struct AgentPicker {
+    pub options: Vec<AgentOption>,
+    pub cursor: usize,
+}
+
+pub struct AgentOption {
+    pub cli: Option<&'static str>,
+    pub label: String,
+    pub unavailable: Option<String>,
+}
+
+impl AgentSelection {
+    pub fn new(cli: Option<String>) -> Self {
+        let default_label = config::load()
+            .and_then(|file| config::effective(&file, None))
+            .map_or_else(
+                |_| "Board default".into(),
+                |cfg| format!("Board default ({})", cfg.agent),
+            );
+        Self {
+            original: cli.clone(),
+            selected: cli,
+            default_label,
+            picker: None,
+        }
+    }
+
+    pub fn open(&mut self) {
+        let file = config::load();
+        let options: Vec<_> = std::iter::once(None)
+            .chain(crate::agent::SUPPORTED_AGENTS.iter().copied().map(Some))
+            .map(|cli| {
+                let unavailable = match &file {
+                    Ok(file) => match config::effective(file, cli) {
+                        Ok(cfg)
+                            if !crate::agent::SUPPORTED_AGENTS.contains(&cfg.agent.as_str()) =>
+                        {
+                            Some("Unsupported agent".into())
+                        }
+                        Ok(cfg) if !config::program_available(&cfg.program) => {
+                            Some(format!("Executable not found: {}", cfg.program))
+                        }
+                        Ok(_) => None,
+                        Err(_) => Some("Invalid agent configuration".into()),
+                    },
+                    Err(_) => Some("Could not load configuration".into()),
+                };
+                AgentOption {
+                    cli,
+                    label: cli.unwrap_or(&self.default_label).to_owned(),
+                    unavailable,
+                }
+            })
+            .collect();
+        let cursor = options
+            .iter()
+            .position(|option| option.cli == self.selected.as_deref())
+            .unwrap_or(0);
+        self.picker = Some(AgentPicker { options, cursor });
+    }
 }
 
 #[derive(Clone)]
@@ -1040,7 +1109,7 @@ impl App {
         title: &str,
         description: &str,
         repo: &str,
-        is_meta: bool,
+        options: BacklogOptions<'_>,
         schedule: Option<Option<crate::schedule::Schedule>>,
     ) -> Result<()> {
         let description = if description.is_empty() {
@@ -1054,7 +1123,7 @@ impl App {
             title,
             description,
             repo,
-            is_meta,
+            options,
             schedule.as_ref().map(Option::as_ref),
         );
         self.finish_task_edit(id, title, result)
@@ -1081,6 +1150,7 @@ impl App {
         description: &str,
         repo_path: &str,
         is_meta: bool,
+        agent_cli: Option<&str>,
         schedule: Option<crate::schedule::Schedule>,
     ) -> Result<()> {
         let repo = if repo_path.is_empty() {
@@ -1098,7 +1168,7 @@ impl App {
         };
         let task = self
             .store
-            .create_scheduled_task(title, desc, &repo, is_meta, schedule)?;
+            .create_scheduled_task(title, desc, &repo, is_meta, agent_cli, schedule)?;
         self.refresh_now()?;
         self.notify(Notification::info(format!(
             "Created {} task: {} ({})",

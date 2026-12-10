@@ -64,9 +64,9 @@ pub fn display(at: i64) -> String {
     }
 }
 
-pub fn preview(input: &str) -> Result<String> {
+pub fn preview(input: &str, agent_cli: Option<&str>) -> Result<String> {
     let at = parse_at(input, Local::now())?;
-    let cfg = config::effective(&config::load()?, None)?;
+    let cfg = config::effective(&config::load()?, agent_cli)?;
     Ok(format!(
         "{} · {} / {}",
         display(at.timestamp()),
@@ -75,18 +75,21 @@ pub fn preview(input: &str) -> Result<String> {
     ))
 }
 
-pub fn prepare(input: &str) -> Result<Option<Schedule>> {
+pub fn prepare(input: &str, agent_cli: Option<&str>) -> Result<Option<Schedule>> {
     if input.trim().is_empty() {
         return Ok(None);
     }
-    let at = parse_at(input, Local::now())?.timestamp();
-    let config = config::effective(&config::load()?, None)?;
+    prepare_at(parse_at(input, Local::now())?.timestamp(), agent_cli).map(Some)
+}
+
+pub fn prepare_at(at: i64, agent_cli: Option<&str>) -> Result<Schedule> {
+    let config = config::effective(&config::load()?, agent_cli)?;
     ensure_worker()?;
-    Ok(Some(Schedule {
+    Ok(Schedule {
         at,
         config,
         error: None,
-    }))
+    })
 }
 
 fn worker_dir() -> Result<std::path::PathBuf> {
@@ -203,7 +206,7 @@ mod tests {
             error: None,
         };
         let task = store
-            .create_scheduled_task("Schedule me", "", "/tmp", false, Some(schedule))
+            .create_scheduled_task("Schedule me", "", "/tmp", false, None, Some(schedule))
             .unwrap();
         run_due(&store).unwrap();
 
