@@ -359,7 +359,7 @@ pub fn restore_orphaned_tasks(store: &TaskStore) -> Result<RestoreResult> {
         }
 
         // 1. Create new tmux session
-        if let Err(e) = tmux::create_session(&session, &wt_path) {
+        if let Err(e) = tmux::create_session(&session, &task.id, &wt_path) {
             eprintln!(
                 "[restore] Failed to create tmux session for {}: {}",
                 short_id, e
@@ -640,7 +640,7 @@ fn launch_task(
     }
 
     // If tmux session creation fails, clean up the worktree
-    if let Err(e) = tmux::create_session(&session, &execution_path) {
+    if let Err(e) = tmux::create_session(&session, &task.id, &execution_path) {
         if branch.is_some() {
             let _ = worktree::cleanup_worktree(&task.repo_path, &execution_path);
         }
@@ -722,7 +722,7 @@ pub fn restart_task(store: &TaskStore, task: &Task) -> Result<Task> {
     }
 
     let session = tmux::session_name(&task.id);
-    if let Err(e) = tmux::create_session(&session, &wt_path) {
+    if let Err(e) = tmux::create_session(&session, &task.id, &wt_path) {
         // Don't clean up worktree on restart failure — it may have user's work
         return Err(e.context("failed to create tmux session"));
     }
@@ -774,7 +774,7 @@ pub fn resume_task(store: &TaskStore, task: &Task) -> Result<Task> {
     }
 
     let session = tmux::session_name(&task.id);
-    if let Err(e) = tmux::create_session(&session, &wt_path) {
+    if let Err(e) = tmux::create_session(&session, &task.id, &wt_path) {
         return Err(e.context("failed to create tmux session"));
     }
 
@@ -843,6 +843,7 @@ pub fn send_message(store: &TaskStore, task: &Task, message: &str) -> Result<Tas
     // introduced, including direct-folder tasks.
     tmux::ensure_task_windows(
         session,
+        &task.id,
         task.worktree_path.as_deref().unwrap_or(&task.repo_path),
     )?;
     let agent_running = tmux::pane_pid(session)

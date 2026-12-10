@@ -8,11 +8,12 @@ mod schedule;
 mod setup;
 mod skills;
 mod store;
+mod terminals;
 mod tmux;
 mod tui;
 mod worktree;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use cli::{Cli, Commands, DependencyCommands};
 use store::TaskStore;
@@ -70,10 +71,33 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    match &cli.command {
+        Commands::TerminalShell {
+            task_id,
+            generation,
+            terminal_id,
+        } => {
+            std::process::exit(terminals::run_shell(task_id, generation, *terminal_id)?);
+        }
+        Commands::TerminalPrune {
+            task_id,
+            generation,
+            socket,
+            session,
+        } => {
+            return terminals::prune(task_id, generation, socket, session);
+        }
+        _ => {}
+    }
+
     let store = TaskStore::open()?;
 
     match cli.command {
-        Commands::Config { .. } => unreachable!("configuration commands are handled above"),
+        Commands::Config { .. }
+        | Commands::TerminalShell { .. }
+        | Commands::TerminalPrune { .. } => {
+            unreachable!("command is handled before opening the task store")
+        }
         Commands::Depends { command } => match command {
             DependencyCommands::Add { task, prerequisite } => {
                 let task = store.get_task(&task)?;
@@ -200,16 +224,21 @@ fn main() -> Result<()> {
         }
         Commands::Attach { task_id } => {
             let task = store.get_task(&task_id)?;
-            let session = task
+            let task = if task
                 .tmux_session
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Task {} has no tmux session", &task.id[..8]))?;
-            if !tmux::session_exists(session) {
-                anyhow::bail!(
-                    "Tmux session '{}' does not exist. Task may have finished.",
-                    session
-                );
-            }
+                .is_some_and(|s| tmux::session_exists(s))
+            {
+                task
+            } else if task.status != store::TaskStatus::Backlog {
+                orchestrator::resume_task(&store, &task)?
+            } else {
+                anyhow::bail!("Task {} has no tmux session", &task.id[..8]);
+            };
+            let session = task
+                .tmux_session
+                .as_deref()
+                .context("task has no tmux session")?;
             println!("┌─────────────────────────────────────────────┐");
             println!("│  Attaching to session '{}'", session);
             println!("│  Detach (return here): Ctrl+B then D        │");
@@ -218,6 +247,7 @@ fn main() -> Result<()> {
             println!("└─────────────────────────────────────────────┘");
             tmux::ensure_task_windows(
                 session,
+                &task.id,
                 task.worktree_path.as_deref().unwrap_or(&task.repo_path),
             )?;
             tmux::attach_session(session)?;

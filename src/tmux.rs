@@ -22,7 +22,7 @@ pub fn list_window_activity() -> HashMap<String, Vec<WindowActivity>> {
             "list-panes",
             "-a",
             "-F",
-            "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_current_command}\t#{pane_pid}",
+            "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_current_command}\t#{?@ab-shell-pid,#{@ab-shell-pid},#{pane_pid}}",
         ])
         .output()
     {
@@ -121,7 +121,17 @@ pub fn session_name(task_id: &str) -> String {
 }
 
 pub fn agent_target(session: &str) -> String {
-    format!("{session}:{AGENT_WINDOW}")
+    let window = format!("{session}:{AGENT_WINDOW}");
+    Command::new("tmux")
+        .args(["display-message", "-p", "-t", &window, "#{@ab-agent-pane}"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            let pane = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            pane.starts_with('%').then_some(pane)
+        })
+        .unwrap_or(window)
 }
 
 /// Create a detached tmux session in the given working directory.
@@ -131,11 +141,23 @@ pub fn agent_target(session: &str) -> String {
 /// this, a subsequent `send_command` can race the shell initialisation — tmux
 /// delivers the characters to the pty but the shell may discard or mishandle
 /// them if it hasn't finished setting up readline.
-pub fn create_session(session: &str, working_dir: &str) -> Result<()> {
+pub fn create_session(session: &str, task_id: &str, working_dir: &str) -> Result<()> {
+    create_agent_session(session, working_dir)?;
+    let result = crate::terminals::restore(session, task_id, working_dir)
+        .and_then(|()| configure_agentboard_bindings());
+    if result.is_err() {
+        let _ = kill_session(session);
+    }
+    result
+}
+
+fn create_agent_session(session: &str, working_dir: &str) -> Result<()> {
     let output = Command::new("tmux")
         .args([
             "new-session",
-            "-d",
+            "-dP",
+            "-F",
+            "#{pane_id}",
             "-s",
             session,
             "-n",
@@ -154,13 +176,19 @@ pub fn create_session(session: &str, working_dir: &str) -> Result<()> {
     // Wait for the shell inside the new pane to be ready. We poll the
     // visible pane content until a shell prompt appears — that means the
     // shell has fully initialised and is ready to accept send-keys input.
-    let result = wait_for_shell_ready(&agent_target(session))
-        .and_then(|()| create_shell_window(session, working_dir))
-        .and_then(|()| configure_agentboard_bindings());
-    if result.is_err() {
+    let pane = String::from_utf8_lossy(&output.stdout);
+    let pane = pane.trim();
+    let marked = Command::new("tmux")
+        .args(["set-option", "-w", "-t", pane, "@ab-agent-pane", pane])
+        .output()?;
+    if !marked.status.success() {
         let _ = kill_session(session);
+        anyhow::bail!(
+            "failed to mark agent pane: {}",
+            String::from_utf8_lossy(&marked.stderr)
+        );
     }
-    result
+    wait_for_shell_ready(pane)
 }
 
 /// Poll until the tmux pane shows a shell prompt, indicating the shell has
@@ -208,7 +236,7 @@ fn wait_for_shell_ready(target: &str) -> Result<()> {
 }
 
 /// Ensure sessions created by older versions gain the named shell window.
-pub fn ensure_task_windows(session: &str, working_dir: &str) -> Result<()> {
+pub fn ensure_task_windows(session: &str, task_id: &str, working_dir: &str) -> Result<()> {
     let output = Command::new("tmux")
         .args([
             "list-windows",
@@ -251,8 +279,9 @@ pub fn ensure_task_windows(session: &str, working_dir: &str) -> Result<()> {
         }
     }
 
+    crate::terminals::configure(session, task_id)?;
     if !has_shell {
-        create_shell_window(session, working_dir)?;
+        crate::terminals::new_shell_window(session, working_dir)?;
     }
     configure_agentboard_bindings()?;
     Ok(())
@@ -291,27 +320,6 @@ fn configure_agentboard_bindings() -> Result<()> {
             let stderr = String::from_utf8_lossy(&output.stderr);
             anyhow::bail!("tmux bind-key failed: {stderr}");
         }
-    }
-    Ok(())
-}
-
-fn create_shell_window(session: &str, working_dir: &str) -> Result<()> {
-    let output = Command::new("tmux")
-        .args([
-            "new-window",
-            "-d",
-            "-t",
-            session,
-            "-n",
-            SHELL_WINDOW,
-            "-c",
-            working_dir,
-        ])
-        .output()
-        .context("failed to create tmux shell window")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("tmux new-window failed: {stderr}");
     }
     Ok(())
 }
@@ -547,13 +555,19 @@ pub fn capture_last_lines(session: &str, n: usize) -> Result<String> {
 pub fn pane_current_command(session: &str) -> Result<String> {
     let target = agent_target(session);
     let output = Command::new("tmux")
-        .args(["list-panes", "-t", &target, "-F", "#{pane_current_command}"])
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            &target,
+            "#{pane_current_command}",
+        ])
         .output()
-        .context("failed to spawn tmux list-panes")?;
+        .context("failed to query tmux pane")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("tmux list-panes failed: {stderr}");
+        anyhow::bail!("tmux pane query failed: {stderr}");
     }
 
     let text = String::from_utf8_lossy(&output.stdout);
@@ -566,13 +580,13 @@ pub fn pane_current_command(session: &str) -> Result<String> {
 pub fn pane_pid(session: &str) -> Result<u32> {
     let target = agent_target(session);
     let output = Command::new("tmux")
-        .args(["list-panes", "-t", &target, "-F", "#{pane_pid}"])
+        .args(["display-message", "-p", "-t", &target, "#{pane_pid}"])
         .output()
-        .context("failed to spawn tmux list-panes (pane_pid)")?;
+        .context("failed to query tmux pane PID")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("tmux list-panes (pane_pid) failed: {stderr}");
+        anyhow::bail!("tmux pane PID query failed: {stderr}");
     }
 
     let text = String::from_utf8_lossy(&output.stdout);
@@ -1254,7 +1268,7 @@ mod tests {
 
         let session = format!("ab-itest-{}", std::process::id());
         let _ = kill_session(&session);
-        create_session(&session, "/tmp").expect("create session");
+        create_agent_session(&session, "/tmp").expect("create session");
 
         // Build a synthetic raw-TUI log: escape sequences, bracketed paste,
         // a stray Ctrl-C, no trailing newline on the final line, plus a line

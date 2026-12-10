@@ -130,6 +130,7 @@ pub fn handle_normal_key(
                             let session = task.tmux_session.as_ref().unwrap().clone();
                             tmux::ensure_task_windows(
                                 &session,
+                                &task.id,
                                 task.worktree_path.as_deref().unwrap_or(&task.repo_path),
                             )?;
                             restore_terminal(terminal)?;
@@ -157,6 +158,7 @@ pub fn handle_normal_key(
                                             let session = session.clone();
                                             tmux::ensure_task_windows(
                                                 &session,
+                                                &updated.id,
                                                 updated
                                                     .worktree_path
                                                     .as_deref()

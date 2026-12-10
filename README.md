@@ -55,6 +55,12 @@ switch with `Ctrl+b s` (or `Ctrl+b 1`/`p`) and return to the agent with
 scroll mode with `Esc`. Switch from the session back to the board with
 `Ctrl+b d`.
 
+Open additional shells with tmux's new-window and split-pane shortcuts. When
+you reopen an interrupted task, Agentboard recreates its open CLI windows and
+panes and restores each shell's command history. Bash, Zsh, and Fish are
+supported. See [Session restoration](docs/SESSION_RESTORATION.md#cli-terminals)
+for details.
+
 Link existing tasks with `ab depends add <task> <prerequisite>`. Related tasks
 share a colored mark on the board, and their cards show a stage such as `2/3`
 plus any unfinished prerequisites. Parallel tasks share a stage. Dependencies
