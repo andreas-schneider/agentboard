@@ -10,10 +10,10 @@ use ratatui::Terminal;
 use crate::orchestrator;
 use crate::prompts::QUICK_PROMPTS;
 use crate::schedule;
-use crate::store::TaskStatus;
+use crate::store::{BacklogOptions, TaskStatus};
 use crate::tmux;
 
-use super::app::{App, InputField, InputMode, Notification, PendingAction};
+use super::app::{AgentSelection, App, InputField, InputMode, Notification, PendingAction};
 use super::{reenter_terminal, restore_terminal};
 
 // ---------------------------------------------------------------------------
@@ -219,6 +219,7 @@ pub fn handle_normal_key(
                 app.input_mode = InputMode::ScheduleTask {
                     task_id: task.id.clone(),
                     field: schedule_field(value),
+                    agent_cli: task.agent_cli.clone(),
                 };
             }
         }
@@ -234,6 +235,7 @@ pub fn handle_normal_key(
             let default_repo_len = default_repo.len();
             app.input_mode = InputMode::TaskForm {
                 editing: None,
+                agent: Box::new(AgentSelection::new(None)),
                 fields: vec![
                     InputField {
                         label: "Title",
@@ -343,6 +345,7 @@ pub fn handle_normal_key(
                     ];
                     app.input_mode = InputMode::TaskForm {
                         editing: Some((task.id, task.schedule)),
+                        agent: Box::new(AgentSelection::new(task.agent_cli)),
                         fields,
                         active_field: 0,
                         is_meta: task.is_meta,
@@ -351,6 +354,7 @@ pub fn handle_normal_key(
                 } else {
                     app.input_mode = InputMode::EditTask {
                         task_id: task.id,
+                        agent_cli: task.agent_cli,
                         fields: vec![InputField {
                             label: "Title",
                             value: task.title,
@@ -442,7 +446,12 @@ pub fn handle_schedule_paste(app: &mut App, text: &str) {
 }
 
 pub fn handle_schedule_key(app: &mut App, code: KeyCode) -> Result<()> {
-    let InputMode::ScheduleTask { task_id, field } = &mut app.input_mode else {
+    let InputMode::ScheduleTask {
+        task_id,
+        field,
+        agent_cli,
+    } = &mut app.input_mode
+    else {
         return Ok(());
     };
     match code {
@@ -453,7 +462,7 @@ pub fn handle_schedule_key(app: &mut App, code: KeyCode) -> Result<()> {
             } else if field.value.trim().is_empty() {
                 Err(anyhow::anyhow!("Enter a start time or press F4 to clear"))
             } else {
-                schedule::prepare(&field.value)
+                schedule::prepare(&field.value, agent_cli.as_deref())
             };
             match result.and_then(|schedule| {
                 app.store.set_schedule(task_id, schedule.as_ref())?;
@@ -477,6 +486,41 @@ pub fn handle_schedule_key(app: &mut App, code: KeyCode) -> Result<()> {
 }
 
 pub fn handle_task_form_key(app: &mut App, key: KeyEvent) -> Result<()> {
+    if let InputMode::TaskForm {
+        agent,
+        fields,
+        active_field,
+        ..
+    } = &mut app.input_mode
+    {
+        if let Some(picker) = &mut agent.picker {
+            match key.code {
+                KeyCode::Esc => agent.picker = None,
+                KeyCode::Up | KeyCode::BackTab => {
+                    picker.cursor =
+                        (picker.cursor + picker.options.len() - 1) % picker.options.len();
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    picker.cursor = (picker.cursor + 1) % picker.options.len();
+                }
+                KeyCode::Enter => {
+                    let option = &picker.options[picker.cursor];
+                    if option.unavailable.is_none() {
+                        agent.selected = option.cli.map(str::to_owned);
+                        agent.picker = None;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if *active_field == fields.len() + 1
+            && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+        {
+            agent.open();
+            return Ok(());
+        }
+    }
     match key.code {
         KeyCode::Esc => {
             submit_task_form(app)?;
@@ -488,8 +532,8 @@ pub fn handle_task_form_key(app: &mut App, key: KeyEvent) -> Result<()> {
                 ..
             } = app.input_mode
             {
-                // Extra slot at fields.len()+1 represents the dialog-level focus
-                *active_field = (*active_field + 1) % (fields.len() + 2);
+                // The meta toggle, agent selector, and dialog follow the text fields.
+                *active_field = (*active_field + 1) % (fields.len() + 3);
             }
         }
         KeyCode::BackTab | KeyCode::Up => {
@@ -500,7 +544,7 @@ pub fn handle_task_form_key(app: &mut App, key: KeyEvent) -> Result<()> {
             } = app.input_mode
             {
                 *active_field = if *active_field == 0 {
-                    fields.len() + 1
+                    fields.len() + 2
                 } else {
                     *active_field - 1
                 };
@@ -534,7 +578,7 @@ pub fn handle_task_form_key(app: &mut App, key: KeyEvent) -> Result<()> {
                     handle_field_paste(&mut fields[*active_field], "\n");
                 } else {
                     // Advance focus to next slot (may wrap to dialog-level)
-                    *active_field = (*active_field + 1) % (fields.len() + 2);
+                    *active_field = (*active_field + 1) % (fields.len() + 3);
                 }
             }
         }
@@ -586,7 +630,7 @@ fn task_form_toggle_is_active(app: &App) -> bool {
     )
 }
 
-/// Dialog-level focus: when the active_field is one past the toggle index.
+/// Dialog-level focus follows the agent selector.
 fn task_form_dialog_is_active(app: &App) -> bool {
     matches!(
         &app.input_mode,
@@ -594,7 +638,7 @@ fn task_form_dialog_is_active(app: &App) -> bool {
             fields,
             active_field,
             ..
-        } if *active_field == fields.len() + 1
+        } if *active_field == fields.len() + 2
     )
 }
 
@@ -602,6 +646,7 @@ fn submit_task_form(app: &mut App) -> Result<()> {
     if let InputMode::TaskForm {
         ref editing,
         ref fields,
+        ref agent,
         is_meta,
         ..
     } = app.input_mode
@@ -618,29 +663,47 @@ fn submit_task_form(app: &mut App) -> Result<()> {
             return Ok(());
         }
         let input = fields[3].value.trim();
-        let schedule_change = if editing
-            .as_ref()
-            .is_some_and(|(_, original)| input == schedule_input(original.as_ref()))
-        {
-            None
-        } else {
-            match schedule::prepare(input) {
-                Ok(schedule) => Some(schedule),
-                Err(error) => {
-                    app.notify(Notification::warn(format!("{error:#}")));
-                    return Ok(());
+        let agent_cli = agent.selected.clone();
+        let original_schedule = editing.as_ref().and_then(|(_, schedule)| schedule.as_ref());
+        let schedule_result = if editing.is_some() && input == schedule_input(original_schedule) {
+            match original_schedule {
+                Some(original) if agent.selected != agent.original => {
+                    schedule::prepare_at(original.at, agent_cli.as_deref())
+                        .map(|schedule| Some(Some(schedule)))
                 }
+                _ => Ok(None),
+            }
+        } else {
+            schedule::prepare(input, agent_cli.as_deref()).map(Some)
+        };
+        let schedule_change = match schedule_result {
+            Ok(change) => change,
+            Err(error) => {
+                app.notify(Notification::warn(format!("{error:#}")));
+                return Ok(());
             }
         };
         if let Some((id, _)) = editing {
             let id = id.clone();
-            app.edit_backlog_task(&id, &title, &description, &repo, is_meta, schedule_change)?;
+            app.edit_backlog_task(
+                &id,
+                &title,
+                &description,
+                &repo,
+                BacklogOptions {
+                    is_meta,
+                    agent_cli_change: (agent.original != agent.selected)
+                        .then_some(agent_cli.as_deref()),
+                },
+                schedule_change,
+            )?;
         } else {
             app.create_new_task(
                 &title,
                 &description,
                 &repo,
                 is_meta,
+                agent_cli.as_deref(),
                 schedule_change.flatten(),
             )?;
         }
@@ -1024,9 +1087,9 @@ fn next_char_boundary(s: &str, pos: usize) -> usize {
 mod tests {
     use super::{
         handle_confirm_key, handle_edit_task_key, handle_field_paste, handle_lane_config_key,
-        handle_task_form_key,
+        handle_task_form_key, AgentSelection,
     };
-    use crate::store::{TaskStatus, TaskStore};
+    use crate::store::{BacklogOptions, TaskStatus, TaskStore};
     use crate::tui::app::{App, InputField, InputMode, PendingAction};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -1071,6 +1134,7 @@ mod tests {
         let mut app = App::new(store, None).unwrap();
         app.input_mode = InputMode::TaskForm {
             editing: None,
+            agent: Box::new(AgentSelection::new(None)),
             fields: vec![
                 InputField {
                     label: "Title",
@@ -1121,7 +1185,14 @@ mod tests {
             error: None,
         };
         let task = store
-            .create_scheduled_task("Old", "Old details", "/tmp/repo", true, Some(schedule))
+            .create_scheduled_task(
+                "Old",
+                "Old details",
+                "/tmp/repo",
+                true,
+                None,
+                Some(schedule),
+            )
             .unwrap();
         store.fail_schedule(&task.id, "failed launch").unwrap();
         let original = store.get_task(&task.id).unwrap().schedule;
@@ -1129,6 +1200,7 @@ mod tests {
         let mut app = App::new(store, None).unwrap();
         app.input_mode = InputMode::TaskForm {
             editing: Some((task.id.clone(), original)),
+            agent: Box::new(AgentSelection::new(None)),
             is_meta: true,
             previous_working_directory: None,
             fields: vec![
@@ -1205,11 +1277,98 @@ mod tests {
                 &saved.title,
                 &saved.description,
                 &saved.repo_path,
-                false,
+                BacklogOptions {
+                    is_meta: false,
+                    agent_cli_change: None,
+                },
                 Some(None),
             )
             .unwrap();
         assert!(app.store.get_task(&task.id).unwrap().schedule.is_none());
+    }
+
+    #[test]
+    fn agent_picker_saves_explicit_cli_and_can_restore_default() {
+        use crate::tui::app::{AgentOption, AgentPicker};
+
+        let store = TaskStore::open_in_memory().unwrap();
+        let mut app = App::new(store, None).unwrap();
+        let fields = vec![
+            InputField {
+                label: "Title",
+                value: "Choose agent".into(),
+                placeholder: "",
+                cursor_pos: 0,
+            },
+            InputField {
+                label: "Working directory",
+                value: "/tmp".into(),
+                placeholder: "",
+                cursor_pos: 0,
+            },
+            InputField {
+                label: "Details",
+                value: String::new(),
+                placeholder: "",
+                cursor_pos: 0,
+            },
+            super::schedule_field(String::new()),
+        ];
+        let mut agent = AgentSelection::new(None);
+        // Fixed availability keeps the keyboard test independent of installed CLIs.
+        agent.picker = Some(AgentPicker {
+            options: vec![
+                AgentOption {
+                    cli: None,
+                    label: "Board default".into(),
+                    unavailable: None,
+                },
+                AgentOption {
+                    cli: Some("pi"),
+                    label: "pi".into(),
+                    unavailable: Some("Executable not found".into()),
+                },
+                AgentOption {
+                    cli: Some("codex"),
+                    label: "codex".into(),
+                    unavailable: None,
+                },
+            ],
+            cursor: 0,
+        });
+        app.input_mode = InputMode::TaskForm {
+            editing: None,
+            active_field: fields.len() + 1,
+            fields: fields.clone(),
+            agent: Box::new(agent),
+            is_meta: false,
+            previous_working_directory: None,
+        };
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        handle_task_form_key(&mut app, down).unwrap();
+        handle_task_form_key(&mut app, enter).unwrap();
+        assert!(matches!(&app.input_mode, InputMode::TaskForm { agent, .. }
+            if agent.selected.is_none() && agent.picker.is_some()));
+        handle_task_form_key(&mut app, down).unwrap();
+        handle_task_form_key(&mut app, enter).unwrap();
+        handle_task_form_key(&mut app, save).unwrap();
+        let task = app.tasks[0].clone();
+        assert_eq!(task.agent_cli.as_deref(), Some("codex"));
+
+        let mut agent = AgentSelection::new(task.agent_cli);
+        agent.selected = None;
+        app.input_mode = InputMode::TaskForm {
+            editing: Some((task.id.clone(), None)),
+            fields,
+            active_field: 0,
+            agent: Box::new(agent),
+            is_meta: false,
+            previous_working_directory: None,
+        };
+        handle_task_form_key(&mut app, save).unwrap();
+        assert!(app.store.get_task(&task.id).unwrap().agent_cli.is_none());
     }
 
     #[test]
@@ -1219,6 +1378,7 @@ mod tests {
         let mut app = App::new(store, None).unwrap();
         let edit_form = || InputMode::EditTask {
             task_id: task.id.clone(),
+            agent_cli: None,
             fields: vec![InputField {
                 label: "Title",
                 value: "New".into(),

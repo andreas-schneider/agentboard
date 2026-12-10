@@ -551,8 +551,11 @@ pub fn start_task_with_options(store: &TaskStore, task: &Task, skip_setup: bool)
         task.status == TaskStatus::Backlog,
         "Only backlog tasks can be started"
     );
-    let config = task.schedule.as_ref().map(|schedule| &schedule.config);
-    let updated = launch_task(store, &task, skip_setup, config)?;
+    let config = match &task.schedule {
+        Some(schedule) => schedule.config.clone(),
+        None => crate::config::effective(&crate::config::load()?, task.agent_cli.as_deref())?,
+    };
+    let updated = launch_task(store, &task, skip_setup, &config)?;
     commit_launch(transaction, &updated)?;
     Ok(updated)
 }
@@ -563,7 +566,7 @@ pub fn start_scheduled_task(store: &TaskStore, id: &str) -> Result<()> {
     if store.schedule_is_due(id, chrono::Utc::now().timestamp())? {
         let task = store.get_task(id)?;
         let schedule = task.schedule.as_ref().context("Missing task schedule")?;
-        match launch_task(store, &task, false, Some(&schedule.config)) {
+        match launch_task(store, &task, false, &schedule.config) {
             Ok(updated) => return commit_launch(transaction, &updated),
             Err(error) => store.fail_schedule(id, &format!("{error:#}"))?,
         }
@@ -590,23 +593,21 @@ fn launch_task(
     store: &TaskStore,
     task: &Task,
     skip_setup: bool,
-    scheduled_config: Option<&crate::config::EffectiveConfig>,
+    config: &crate::config::EffectiveConfig,
 ) -> Result<Task> {
     let session = tmux::session_name(&task.id);
     anyhow::ensure!(
         !tmux::session_exists(&session),
         "Task already has a tmux session: {session}"
     );
-    let harness = if let Some(config) = scheduled_config {
-        anyhow::ensure!(
-            crate::config::program_available(&config.program),
-            "Scheduled agent program '{}' was not found on PATH",
-            config.program
-        );
-        agent::harness_for(&config.agent).context("Unsupported scheduled agent")?
-    } else {
-        agent::default_harness()
-    };
+    let harness = agent::harness_for(&config.agent)
+        .with_context(|| format!("Unsupported agent CLI '{}'", config.agent))?;
+    anyhow::ensure!(
+        crate::config::program_available(&config.program),
+        "Agent CLI '{}' executable '{}' was not found on PATH",
+        config.agent,
+        config.program
+    );
     skills::install_board_skill(harness.name())?;
     if task.is_meta && !std::path::Path::new(&task.repo_path).exists() {
         std::fs::create_dir_all(&task.repo_path)
@@ -649,10 +650,7 @@ fn launch_task(
 
     // If agent spawn fails, kill the tmux session and clean up worktree
     let prompt = build_prompt(task);
-    let agent_cmd = match scheduled_config {
-        Some(config) => agent::scheduled_command(config, &prompt),
-        None => harness.spawn_command(&prompt),
-    };
+    let agent_cmd = agent::scheduled_command(config, &prompt);
     let cmd = if skip_setup {
         agent_cmd
     } else if let Some(config) = setup_config {
