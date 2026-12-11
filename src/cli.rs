@@ -25,6 +25,19 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    #[command(hide = true)]
+    TerminalShell {
+        task_id: String,
+        generation: String,
+        terminal_id: Option<uuid::Uuid>,
+    },
+    #[command(hide = true)]
+    TerminalPrune {
+        task_id: String,
+        generation: String,
+        socket: String,
+        session: String,
+    },
     /// Manage prerequisites between existing tasks
     Depends {
         #[command(subcommand)]
