@@ -78,6 +78,7 @@ fn recovers_open_task_shells_and_their_histories_after_server_crash() {
     )
     .unwrap();
     std::fs::write(home.join(".bash_profile"), "PS1='ready$ '\n").unwrap();
+    std::fs::write(home.join(".bash_history"), "echo SHARED_BEFORE_TASK\n").unwrap();
     std::fs::write(home.join(".hushlogin"), "").unwrap();
 
     let created = checked(board.ab(&["new", "terminal recovery", "-r", work.to_str().unwrap()]));
@@ -122,6 +123,9 @@ fn recovers_open_task_shells_and_their_histories_after_server_crash() {
     for pane in [first, split.trim(), extra.trim(), closed.trim()] {
         wait_for(|| board.capture(pane).contains("ready$"));
     }
+    board.send(first, "history; echo INITIAL_HISTORY_READY");
+    wait_for(|| board.capture(first).contains("\nINITIAL_HISTORY_READY\n"));
+    assert!(board.capture(first).contains("SHARED_BEFORE_TASK"));
 
     board.send(first, "cd sub; echo FIRST_HISTORY");
     board.send(split.trim(), "echo SPLIT_HISTORY; sleep 60");
@@ -129,6 +133,29 @@ fn recovers_open_task_shells_and_their_histories_after_server_crash() {
     wait_for(|| board.capture(first).contains("\nFIRST_HISTORY\n"));
     wait_for(|| board.capture(split.trim()).contains("\nSPLIT_HISTORY\n"));
     wait_for(|| board.capture(extra.trim()).contains("\nEXTRA_HISTORY\n"));
+    wait_for(|| {
+        let shared = std::fs::read_to_string(home.join(".bash_history")).unwrap();
+        ["FIRST_HISTORY", "SPLIT_HISTORY", "EXTRA_HISTORY"]
+            .iter()
+            .all(|marker| shared.contains(marker))
+    });
+    let late = board.tmux(&[
+        "new-window",
+        "-dP",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        &session,
+        "-n",
+        "late",
+    ]);
+    wait_for(|| board.capture(late.trim()).contains("ready$"));
+    board.send(late.trim(), "history | head -n 10; echo SHARED_READY");
+    wait_for(|| board.capture(late.trim()).contains("\nSHARED_READY\n"));
+    assert!(board
+        .capture(late.trim())
+        .contains("cd sub; echo FIRST_HISTORY"));
+    board.tmux(&["kill-window", "-t", late.trim()]);
     board.tmux(&["kill-window", "-t", closed.trim()]);
 
     let records = || {
@@ -175,24 +202,41 @@ fn recovers_open_task_shells_and_their_histories_after_server_crash() {
     for line in panes.lines().filter(|line| !line.starts_with("agent ")) {
         let (_, pane) = line.split_once(' ').unwrap();
         wait_for(|| board.capture(pane).contains("ready$"));
-        board.send(pane, "history; echo HISTORY_READY");
+        board.send(pane, "history | head -n 5; echo HISTORY_READY");
         wait_for(|| board.capture(pane).contains("\nHISTORY_READY\n"));
         let cwd = board.tmux(&["display-message", "-p", "-t", pane, "#{pane_current_path}"]);
         histories.push((board.capture(pane), cwd));
     }
+    for (history, _) in &histories {
+        assert!(history.contains("echo SHARED_BEFORE_TASK"), "{histories:?}");
+    }
+    let terminal_root = std::fs::read_dir(home.join(".agentboard/terminals"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let private_histories: Vec<_> = std::fs::read_dir(terminal_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("history"))
+        .filter(|path| path.is_file())
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
     for marker in ["FIRST_HISTORY", "SPLIT_HISTORY", "EXTRA_HISTORY"] {
         assert_eq!(
-            histories
+            private_histories
                 .iter()
-                .filter(|(history, _)| history.contains(marker))
+                .filter(|history| history.contains(marker))
                 .count(),
-            1,
-            "{histories:?}"
+            1
         );
     }
+    assert!(private_histories
+        .iter()
+        .all(|history| !history.contains("SHARED_BEFORE_TASK")));
     let (_, cwd) = histories
         .iter()
-        .find(|(history, _)| history.contains("FIRST_HISTORY"))
+        .find(|(_, cwd)| cwd.trim() == work.join("sub").to_str().unwrap())
         .unwrap();
     assert_eq!(cwd.trim(), work.join("sub").to_str().unwrap());
 

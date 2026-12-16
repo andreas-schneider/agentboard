@@ -39,9 +39,12 @@ history settings.
 
 Bash and Zsh history files and terminal records live under
 `~/.agentboard/terminals/<task-id>/`. Fish uses a named history in its normal
-data directory. Bash saves before execution using a DEBUG trap. If the shell
-already has a DEBUG trap, Agentboard leaves it in place and saves at the next
-prompt. A command still running at the time of the crash may be missing in
-that case. Other shells and panes started with an explicit tmux command can
-use their own history settings. A sudden power loss can lose recent writes
+data directory. New Bash and Zsh shells load the user's shared history at
+startup, then add their own commands to both the shared history file and their
+pane's history file. Fish currently keeps its pane history separate from the
+default Fish history. Bash saves before execution using a DEBUG trap. If the
+shell already has a DEBUG trap, Agentboard leaves it in place and saves at the
+next prompt. A command still running at the time of the crash may be missing
+in that case. Other shells and panes started with an explicit tmux command
+can use their own history settings. A sudden power loss can lose recent writes
 still buffered by the operating system.
